@@ -2,6 +2,7 @@
 tuning and training; parallel runs; corrected masks with VRC marks and tables that match them."""
 
 import json
+import re
 
 import numpy as np
 import pandas as pd
@@ -17,6 +18,7 @@ from recap.workspace import Workspace
 # A method with everything a module can offer: options, preview, tuning, training, two pipelines.
 METHOD_MODULE = """
 import json
+import re
 
 import numpy as np
 from pydantic import BaseModel, Field
@@ -246,7 +248,7 @@ def test_manual_count_numbers_in_the_tables(synth_dir):
     assert rows["img1.tif"]["manual_counts"] == 2 and rows["img2.tif"]["manual_counts"] == 0
     run = sorted((synth_dir / "processed" / "runs").iterdir())[-1]
     summary = pd.read_csv(next(run.glob("image_summary_*.csv")))
-    got = dict(zip(summary.image.map(lambda s: s.split("/")[-1]), summary.manual_counts, strict=True))
+    got = dict(zip(summary.image.map(lambda s: re.split(r"[\\/]", s)[-1]), summary.manual_counts, strict=True))
     assert got["img1.tif"] == 2 and got["img2.tif"] == 0 and set(summary.counting_method) == {"hsv1-nuclei"}
     out = run_cli("modules", "run", "hsv1-nuclei", "infection_summary", p).output
     assert "[hsv1-nuclei run" in out

@@ -1,6 +1,7 @@
 """The assistant: tools, approvals, data policy, skills, drafts, providers and Copilot (scripted models)."""
 
 import json
+import os
 
 import httpx
 import pytest
@@ -434,3 +435,25 @@ def test_numbers_only_also_holds_for_what_modules_return():
     out = _numbers_only({"n": 4, "pct": 25.0, "ok": True, "note": "short", "blob": "x" * 500, "pixels": [1, 2]})
     assert out["n"] == 4 and out["pct"] == 25.0 and out["ok"] is True and out["note"] == "short"
     assert out["blob"].startswith("(held back") and out["pixels"].startswith("(held back")
+
+
+def test_skill_files_are_read_with_the_backend_for_this_system(tmp_path, monkeypatch):
+    """LocalWorkspaceBackend refuses to start on Windows (5.6.0's first Windows CI run): there the
+    assistant reads its skill files with WindowsWorkspaceBackend."""
+    import pydantic_ai.workspaces as workspaces
+
+    from recap.ai import agent
+
+    if os.name == "nt":
+        assert isinstance(agent._skill_files(tmp_path), workspaces.WindowsWorkspaceBackend)
+        return
+    assert isinstance(agent._skill_files(tmp_path), workspaces.LocalWorkspaceBackend)
+
+    class Windows:  # (the real one cannot even be made here: no Windows paths on this system)
+        def __init__(self, folder):
+            self.folder = folder
+
+    monkeypatch.setattr(agent.os, "name", "nt")
+    monkeypatch.setattr(workspaces, "WindowsWorkspaceBackend", Windows)
+    chosen = agent._skill_files(tmp_path)
+    assert isinstance(chosen, Windows) and chosen.folder == tmp_path

@@ -64,7 +64,6 @@ def gather_skills(ws) -> Path:
 
 def build_agent(model, ws, settings: AISettings):
     from pydantic_ai import Agent, DeferredToolRequests
-    from pydantic_ai.workspaces import LocalWorkspaceBackend
     from pydantic_ai_harness import Skills
 
     from recap.modules.manager import ModuleManager
@@ -82,9 +81,17 @@ def build_agent(model, ws, settings: AISettings):
         output_type=[str, DeferredToolRequests],
         instructions=instructions,
         toolsets=[toolset],
-        capabilities=[Skills(skills.name, workspace=LocalWorkspaceBackend(skills.parent), duplicate_names="error")],
+        capabilities=[Skills(skills.name, workspace=_skill_files(skills.parent), duplicate_names="error")],
         retries=2,
     )
+
+
+def _skill_files(folder: Path):
+    """Where Skills reads the skill files (it only reads them): Pydantic AI's backend for this
+    system, since LocalWorkspaceBackend refuses to start on Windows."""
+    from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend
+
+    return WindowsWorkspaceBackend(folder) if os.name == "nt" else LocalWorkspaceBackend(folder)
 
 
 class Session:

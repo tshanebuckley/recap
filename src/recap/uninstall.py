@@ -174,7 +174,8 @@ def delete_later(folders: list[Path], pid: int, launch: bool = True) -> Path:
             retry = f'if exist "{f}" (set /a n+=1 & timeout /t 2 /nobreak >NUL & if %n% LSS 30 goto del_{i})'
             lines += ["set n=0", f":del_{i}", f'rmdir /s /q "{f}" 2>NUL', retry, f'rmdir "{f.parent}" 2>NUL']
         lines.append('del "%~f0"')
-        script.write_text("\r\n".join(lines) + "\r\n", encoding="ascii", errors="replace")
+        # newline="": the lines already end in \r\n (Windows would otherwise make that \r\r\n)
+        script.write_text("\r\n".join(lines) + "\r\n", encoding="ascii", errors="replace", newline="")
         cmd = ["cmd.exe", "/c", str(script)]
         flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
         kw = {"creationflags": flags, "close_fds": True}
