@@ -78,7 +78,9 @@ def test_windows_script_and_settings_apps_entry(tmp_path, monkeypatch):
     script = u.delete_later([tmp_path / "recap" / "5.5.0"], 1234, launch=False)
     text = script.read_bytes().decode("ascii")
     assert 'tasklist /FI "PID eq 1234"' in text and f'rmdir /s /q "{tmp_path / "recap" / "5.5.0"}"' in text
-    assert text.endswith('del "%~f0"\r\n')
+    assert text.endswith('del "%~f0"\r\n') and "\r\r\n" not in text
+    log = script.with_suffix(".log")
+    assert f'set "LOG={log}"' in text and "rmdir /s /q" in text and "NOT deleted, still in use" in text
     v = u.apps_entry_values(tmp_path / "recap.bat", tmp_path / "recap.ico", "5.5.0")
     assert v["Publisher"] == "Shane Buckley" and v["UninstallString"].endswith('recap.bat" uninstall')
 

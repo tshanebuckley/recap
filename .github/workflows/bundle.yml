@@ -96,7 +96,7 @@ jobs:
           "$RUNNER_TEMP/recap/recap" ai model check  # llama-server runs here (no model in this test)
           mkdir ws && "$RUNNER_TEMP/recap/recap" init ws && "$RUNNER_TEMP/recap/recap" status ws
           "$RUNNER_TEMP/recap/recap" uninstall --yes
-          for i in $(seq 30); do [ -e "$RUNNER_TEMP/recap" ] || break; sleep 2; done
+          for i in $(seq 150); do [ -e "$RUNNER_TEMP/recap" ] || break; sleep 2; done  # (up to 5 minutes)
           if [ -e "$RUNNER_TEMP/recap" ]; then echo "uninstall left $RUNNER_TEMP/recap"; exit 1; fi
           test -d ws  # (a workspace is never touched)
 
@@ -120,8 +120,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\recap\recap.bat" status ws
           & "$env:RUNNER_TEMP\recap\recap.bat" uninstall --yes
-          foreach ($i in 1..30) { if (-not (Test-Path "$env:RUNNER_TEMP\recap")) { break }; Start-Sleep 2 }
-          if (Test-Path "$env:RUNNER_TEMP\recap") { throw "uninstall left $env:RUNNER_TEMP\recap" }
+          # (deleting thousands of files takes a while on Windows: up to 5 minutes)
+          $t0 = Get-Date
+          foreach ($i in 1..150) { if (-not (Test-Path "$env:RUNNER_TEMP\recap")) { break }; Start-Sleep 2 }
+          Write-Host "Uninstall took $([int]((Get-Date) - $t0).TotalSeconds) s after recap closed."
+          Get-ChildItem $env:TEMP -Filter "recap-uninstall-*.log" | ForEach-Object { Write-Host "--- $($_.Name)"; Get-Content $_.FullName }
+          if (Test-Path "$env:RUNNER_TEMP\recap") {
+              $left = @(Get-ChildItem "$env:RUNNER_TEMP\recap" -Recurse -File -ErrorAction SilentlyContinue)
+              Write-Host "$($left.Count) file(s) left, for example:"; $left | Select-Object -First 15 | ForEach-Object { Write-Host "  $($_.FullName)" }
+              Get-Process | Where-Object { $_.Path -like "$env:RUNNER_TEMP\recap\*" } | ForEach-Object { Write-Host "still running: $($_.Name) ($($_.Id)) $($_.Path)" }
+              throw "uninstall left $env:RUNNER_TEMP\recap"
+          }
           if (-not (Test-Path ws)) { throw "the workspace was removed" }
 
       - name: Attach to the release

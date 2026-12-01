@@ -98,9 +98,12 @@ recap installation on the computer).
 **Your workspaces are never touched**: images, counts, corrected masks, settings and trained
 models stay in their folders. Install a new version and open them again.
 
-**Done when:** the icons are gone at once, the program's folder is gone a few seconds after
-recap closed, recap is no longer in Settings > Apps, and your workspaces are unchanged.
+**Done when:** the icons are gone at once, the program's folder is gone after recap closed
+(about 7 GB of files: on Windows this can take a few minutes), recap is no longer in Settings >
+Apps, and your workspaces are unchanged.
 
 **Watch out for:** in a source checkout (pixi, for developers) only the icons are removed; delete
-the folder yourself. Each installed version takes about 7 GB: `--all-versions` (or the tick box)
+the folder yourself. On Windows, if the folder is still there after a few minutes,
+`recap-uninstall-<number>.log` in your temp folder (type `%TEMP%` in File Explorer's address bar)
+says what happened, such as a file still in use; close that program and delete the folder. Each installed version takes about 7 GB: `--all-versions` (or the tick box)
 removes old ones too.

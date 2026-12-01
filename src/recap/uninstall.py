@@ -157,22 +157,32 @@ def uninstall(p: Plan, wait_for_pid: int | None = None) -> list[str]:
     folders = ([p.install] if p.install else []) + p.other_versions
     if folders:
         script = delete_later(folders, wait_for_pid or os.getpid())
-        done.append(f"{', '.join(map(str, folders))}: deleted as soon as recap has closed (by {script.name})")
+        how = f"by {script.name}" + (f"; what it did: {script.with_suffix('.log')}" if sys.platform == "win32" else "")
+        done.append(f"{', '.join(map(str, folders))}: deleted as soon as recap has closed ({how})")
     log.info("uninstalled: %s", "; ".join(done) or "nothing to remove")
     return done
 
 
 def delete_later(folders: list[Path], pid: int, launch: bool = True) -> Path:
     """Write and start a script that waits for process pid to end, then deletes the folders (and
-    their parent folder if that is left empty), then itself. Returns the script."""
+    their parent folder if that is left empty), then itself. Returns the script. On Windows it
+    keeps a log next to it (recap-uninstall-<pid>.log): when recap closed, and each folder deleted
+    or left, with the reason."""
     tmp = Path(tempfile.gettempdir())
     if sys.platform == "win32":
         script = tmp / f"recap-uninstall-{pid}.cmd"
-        lines = ["@echo off", ":wait", f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
-                 "if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)", "cd /d %TEMP%"]  # fmt: skip
+        log = tmp / f"recap-uninstall-{pid}.log"
+        lines = ["@echo off", f'set "LOG={log}"',
+                 f'>"%LOG%" echo %DATE% %TIME% waiting for recap (process {pid}) to close',
+                 ":wait", f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
+                 "if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)",
+                 '>>"%LOG%" echo %DATE% %TIME% recap closed', "cd /d %TEMP%"]  # fmt: skip
         for i, f in enumerate(folders):  # (a file still in use: try again for about a minute)
             retry = f'if exist "{f}" (set /a n+=1 & timeout /t 2 /nobreak >NUL & if %n% LSS 30 goto del_{i})'
-            lines += ["set n=0", f":del_{i}", f'rmdir /s /q "{f}" 2>NUL', retry, f'rmdir "{f.parent}" 2>NUL']
+            report = (f'if exist "{f}" (>>"%LOG%" echo %DATE% %TIME% NOT deleted, still in use: "{f}") '
+                      f'else (>>"%LOG%" echo %DATE% %TIME% deleted: "{f}")')  # fmt: skip
+            lines += ["set n=0", f":del_{i}", f'rmdir /s /q "{f}" 2>>"%LOG%"', retry, report]
+            lines.append(f'rmdir "{f.parent}" 2>NUL')
         lines.append('del "%~f0"')
         # newline="": the lines already end in \r\n (Windows would otherwise make that \r\r\n)
         script.write_text("\r\n".join(lines) + "\r\n", encoding="ascii", errors="replace", newline="")
