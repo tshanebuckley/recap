@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -169,16 +170,27 @@ def delete_later(folders: list[Path], pid: int, launch: bool = True) -> Path:
     keeps a log next to it (recap-uninstall-<pid>.log): when recap closed, and each folder deleted
     or left, with the reason."""
     tmp = Path(tempfile.gettempdir())
+    ready = tmp / f"recap-uninstall-{pid}.ready"
     if sys.platform == "win32":
         script = tmp / f"recap-uninstall-{pid}.cmd"
         log = tmp / f"recap-uninstall-{pid}.log"
+        # Wait on recap's process itself, not on its number: Windows soon gives a closed process's
+        # number to another one (5.6.0's CI: the script waited on that one). PowerShell opens the
+        # process while recap still runs (recap waits for the .ready file), then waits for it to end.
+        # (-Command, not a .ps1 file: execution policy does not apply to it.)
+        ps_ready = str(ready).replace("'", "''")  # (a quote in a user name: O'Brien)
+        wait = (
+            f"$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; if ($p) {{ $null = $p.Handle }}; "
+            f"Set-Content -LiteralPath '{ps_ready}' -Value ok; if ($p) {{ $p.WaitForExit() }}"
+        )
+        pause = "ping -n 3 127.0.0.1 >NUL"  # (about 2 s; `timeout` fails without a console)
         lines = ["@echo off", f'set "LOG={log}"',
                  f'>"%LOG%" echo %DATE% %TIME% waiting for recap (process {pid}) to close',
-                 ":wait", f'tasklist /FI "PID eq {pid}" 2>NUL | find "{pid}" >NUL',
-                 "if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)",
+                 f'powershell.exe -NoProfile -NonInteractive -Command "{wait}" 2>>"%LOG%"',
+                 f'del "{ready}" 2>NUL',
                  '>>"%LOG%" echo %DATE% %TIME% recap closed', "cd /d %TEMP%"]  # fmt: skip
         for i, f in enumerate(folders):  # (a file still in use: try again for about a minute)
-            retry = f'if exist "{f}" (set /a n+=1 & timeout /t 2 /nobreak >NUL & if %n% LSS 30 goto del_{i})'
+            retry = f'if exist "{f}" (set /a n+=1 & {pause} & if %n% LSS 30 goto del_{i})'
             report = (f'if exist "{f}" (>>"%LOG%" echo %DATE% %TIME% NOT deleted, still in use: "{f}") '
                       f'else (>>"%LOG%" echo %DATE% %TIME% deleted: "{f}")')  # fmt: skip
             lines += ["set n=0", f":del_{i}", f'rmdir /s /q "{f}" 2>>"%LOG%"', retry, report]
@@ -207,7 +219,12 @@ def delete_later(folders: list[Path], pid: int, launch: bool = True) -> Path:
         cmd = ["/bin/sh", str(script)]
         kw = {"start_new_session": True}
     if launch:
+        ready.unlink(missing_ok=True)
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+        if sys.platform == "win32" and pid == os.getpid():  # (stay until the script holds this process)
+            deadline = time.monotonic() + 15
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
     return script
 
 

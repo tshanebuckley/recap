@@ -77,12 +77,33 @@ def test_windows_script_and_settings_apps_entry(tmp_path, monkeypatch):
     monkeypatch.setattr(u.sys, "platform", "win32")
     script = u.delete_later([tmp_path / "recap" / "5.5.0"], 1234, launch=False)
     text = script.read_bytes().decode("ascii")
-    assert 'tasklist /FI "PID eq 1234"' in text and f'rmdir /s /q "{tmp_path / "recap" / "5.5.0"}"' in text
+    assert f'rmdir /s /q "{tmp_path / "recap" / "5.5.0"}"' in text
     assert text.endswith('del "%~f0"\r\n') and "\r\r\n" not in text
     log = script.with_suffix(".log")
     assert f'set "LOG={log}"' in text and "rmdir /s /q" in text and "NOT deleted, still in use" in text
+    # waits on the process itself (a closed process's number is soon reused), and never on `timeout`,
+    # which fails in a script without a console (5.6.0's first Windows CI runs)
+    assert "Get-Process -Id 1234" in text and "WaitForExit()" in text and "tasklist" not in text
+    assert "timeout" not in text and "ping -n 3 127.0.0.1" in text
     v = u.apps_entry_values(tmp_path / "recap.bat", tmp_path / "recap.ico", "5.5.0")
     assert v["Publisher"] == "Shane Buckley" and v["UninstallString"].endswith('recap.bat" uninstall')
+
+
+def test_on_windows_recap_stays_until_the_script_holds_its_process(tmp_path, monkeypatch):
+    import os
+    import threading
+
+    monkeypatch.setattr(u.sys, "platform", "win32")
+    monkeypatch.setattr(u.tempfile, "gettempdir", lambda: str(tmp_path))
+    ready = tmp_path / f"recap-uninstall-{os.getpid()}.ready"
+
+    def popen(cmd, **kw):  # (the script: PowerShell opens recap's process, then says so)
+        threading.Timer(0.5, ready.write_text, args=("ok",)).start()
+
+    monkeypatch.setattr(u.subprocess, "Popen", popen)
+    t0 = time.monotonic()
+    u.delete_later([tmp_path / "recap" / "5.6.0"], os.getpid())
+    assert ready.exists() and 0.4 < time.monotonic() - t0 < 10
 
 
 def test_uninstall_command(installed, monkeypatch):
