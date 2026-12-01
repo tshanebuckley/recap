@@ -30,9 +30,9 @@ import yaml
 from recap.config import PipelineConfig, load_config
 from recap.errors import RecapError
 from recap.evaluate import Reference, Score, score_config
+from recap.evaluate import mask_references as references
 from recap.modelpath import use_model_root
 from recap.segment import combine
-from recap.tune import references
 from recap.workspace import Workspace
 
 log = logging.getLogger(__name__)
@@ -276,3 +276,170 @@ def compare_models(
         if m is not None:
             ws.set_model_metrics(family, m["version"], {**(m["metrics"] or {}), "compare": row})
     return rows
+
+
+# ---- training a module's method (Module.train) ------------------------------------------------------------
+def training_examples(ws: Workspace, cfg: PipelineConfig, refs: list[Reference]) -> list:
+    """TrainingExample for each corrected image: the image, its corrected mask, and VRC+ / VRC- for
+    each nucleus (the person's mark, else recap's call)."""
+    import tifffile
+
+    from recap.corrected import measure_mask
+    from recap.io import load_channels
+    from recap.modules.api import TrainingExample
+
+    out = []
+    for r in refs:
+        c = ws.resolve(r.sha256, cfg).cfg
+        img = load_channels(r.path, c.input.exclude_regions)
+        labels = tifffile.imread(r.mask)
+        info = ws.corrected_mask(r.sha256) or {}
+        table = measure_mask(labels, img, c, info.get("vrc"))
+        vrc = {int(lab): bool(inf) for lab, inf in zip(table["label"], table["infected"], strict=True)}
+        out.append(TrainingExample(r.path.name, img, labels, vrc, c))
+    return out
+
+
+def _with_module_model(cfg: PipelineConfig, module: str, path: Path | None) -> PipelineConfig:
+    d = cfg.model_dump(mode="json")
+    d.setdefault("modules", {}).setdefault(module, {})
+    if path is None:
+        d["modules"][module].pop("model", None)
+    else:
+        d["modules"][module]["model"] = str(path)
+    return PipelineConfig.model_validate(d)
+
+
+def _score_method(ws: Workspace, counter, cfg: PipelineConfig, examples: list) -> dict[str, float]:
+    """F1 (and the rest of evaluate.Score) of a method's masks against the corrected ones."""
+    score = Score()
+    for ex in examples:
+        c = ws.resolve(_sha_of_name(ws, ex.name), cfg).cfg
+        res = counter(c, ex.channels, ex.name)
+        score.add(res.labels, ex.labels)
+    return score.as_dict()
+
+
+def _sha_of_name(ws: Workspace, name: str) -> str:
+    return next(r["sha256"] for r in ws.status() if r["name"] == name)
+
+
+def train_method(
+    ws: Workspace,
+    method: str,
+    val_fraction: float = 0.2,
+    seed: int | None = 0,
+    note: str | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> TrainResult:
+    """Train a module's method on the workspace's corrected masks (its @MODULE.train), save it as a
+    new version (recap-data/models/module-<module>/vN) and score it against the corrected masks it
+    did not learn from, next to the method without it."""
+    from recap.modules.manager import ModuleManager
+
+    use_model_root(ws.root)
+    _, cfg, _ = load_config(ws.settings_path)
+    m = ModuleManager(ws.root).method(method)
+    if m.builtin:
+        raise RecapError("recap's own method trains StarDist or Cellpose: recap train --family stardist")
+    if not m.can_train:
+        raise RecapError(f"the method {m.id} cannot be trained (its module has no @MODULE.train)")
+    refs = references(ws, cfg)
+    if not refs:
+        raise RecapError("no corrected masks yet: correct some outlines first (Fix outlines tab)")
+    trn, val = split(refs, val_fraction, seed)
+    examples_trn, examples_val = training_examples(ws, cfg, trn), training_examples(ws, cfg, val)
+    family, mod = m.family, m.module.name
+    version = ws.next_model_version(family)
+    out = ws.model_dir(family, version)
+    out.mkdir(parents=True, exist_ok=True)
+    say = progress or (lambda msg: log.info(msg))
+    say(f"training {m.id} v{version} on {len(examples_trn)} corrected image(s)")
+    options = m.module.module.options({k: v for k, v in (cfg.modules.get(mod) or {}).items() if k != "model"})
+    reported = m.module.module.train_fn(examples_trn, out, options, lambda d, t: say(f"training: {d}/{t}")) or {}
+    counter = m.counter(ws.root)
+    check = examples_val or examples_trn  # (one corrected image: scored on what it learned from)
+    metrics = {
+        "validation_images": len(examples_val) or "none (scored on the training image)",
+        "reported": reported,
+        "new": _score_method(ws, counter, _with_module_model(cfg, mod, out), check),
+        "start": _score_method(ws, counter, cfg, check),
+    }
+    info = {
+        "family": family,
+        "version": version,
+        "method": m.id,
+        "module_version": m.module.manifest.version,
+        "settings": {"val_fraction": val_fraction, "seed": seed},
+        "train_images": [r.sha256 for r in trn],
+        "val_images": [r.sha256 for r in val],
+        "metrics": metrics,
+        "note": note,
+    }
+    (out / "recap-model.yaml").write_text(yaml.safe_dump(info, sort_keys=False), encoding="utf-8")
+    ws.register_model(family, version, out, parent=None, settings=info["settings"], train_images=info["train_images"],
+                      val_images=info["val_images"], metrics=metrics, note=note)  # fmt: skip
+    say(f"v{version}: f1 {metrics['new']['f1']} (without it: {metrics['start']['f1']})")
+    return TrainResult(family, version, out, metrics, info["train_images"], info["val_images"])
+
+
+def compare_method_models(ws: Workspace, method: str, progress: Callable[[str], None] | None = None) -> list[dict]:
+    """Score a module's method without a trained version and with each of its versions on all
+    corrected images (images a version learned from counted apart, as compare_models)."""
+    from recap.modules.manager import ModuleManager
+
+    use_model_root(ws.root)
+    _, cfg, _ = load_config(ws.settings_path)
+    m = ModuleManager(ws.root).method(method)
+    if m.builtin:
+        raise RecapError("recap's own method: recap models compare --family stardist")
+    refs = references(ws, cfg)
+    examples = training_examples(ws, cfg, refs)
+    counter = m.counter(ws.root)
+    rows = []
+    candidates = [("without a trained version", None, set())]
+    candidates += [(f"v{v['version']}", v, set(v["train_images"] or [])) for v in ws.models(m.family)]
+    for name, v, trained in candidates:
+        if progress:
+            progress(f"scoring {name}")
+        c = _with_module_model(cfg, m.module.name, Path(v["path"]) if v else None)
+        row = {"model": name, "n_images": len(examples), "n_trained_on": len([r for r in refs if r.sha256 in trained]),
+               **_score_method(ws, counter, c, examples)}  # fmt: skip
+        rows.append(row)
+        if v is not None:
+            ws.set_model_metrics(m.family, v["version"], {**(v["metrics"] or {}), "compare": row})
+    return rows
+
+
+def use_method_model(ws: Workspace, method: str, version: int | None) -> str | None:
+    """Count with a trained version of a module's method (None: without one): written into
+    recap.yaml (modules.<module>.model), so its images become out of date."""
+    from recap.modules.manager import ModuleManager
+    from recap.settingsfile import remove_keys, set_values
+
+    m = ModuleManager(ws.root).method(method)
+    if m.builtin:
+        raise RecapError("recap's own method: recap models use --family stardist")
+    key = f"modules.{m.module.name}.model"
+    if version is None:
+        remove_keys(ws.settings_path, [key])
+        return None
+    v = next((x for x in ws.models(m.family) if x["version"] == version), None)
+    if v is None:
+        raise RecapError(f"no version v{version} of {m.id} in this workspace")
+    value = ws.rel(v["path"])
+    set_values(ws.settings_path, {key: value})
+    return value
+
+
+def method_model_in_use(ws: Workspace, method: str) -> int | None:
+    from recap.modules.manager import ModuleManager
+
+    m = ModuleManager(ws.root).method(method)
+    if m.builtin:
+        return None
+    current = (ws.settings().modules.get(m.module.name) or {}).get("model")
+    for v in ws.models(m.family):
+        if current and Path(v["path"]).resolve() == (ws.abs(current) or Path(current)).resolve():
+            return v["version"]
+    return None

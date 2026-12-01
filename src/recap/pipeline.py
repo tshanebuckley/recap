@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from recap.config import FilterConfig, PipelineConfig
 from recap.filters import EXCLUSION_REASONS, apply_filters
 from recap.io import exclusion_mask, load_channels
 from recap.levels import settings_hash
+from recap.logs import span
 from recap.measure import infected_label_image, measure_nuclei, object_features, pct
 from recap.qc import batch_qc, image_qc
 from recap.segment import (
@@ -134,6 +136,8 @@ ProgressFn = Callable[[int, int, Path, dict[str, Any]], None]
 SUMMARY_COLUMNS = (
     (
         "image",
+        "counting_method",
+        "manual_counts",
         "n_nuclei",
         "n_infected",
         "n_uninfected",
@@ -153,8 +157,25 @@ SUMMARY_COLUMNS = (
 )
 
 
+def check_channels(cfg: PipelineConfig, n_channels: int, name: str = "This image") -> None:
+    """A clear message when the settings name a channel the image does not have."""
+    from recap.errors import ConfigError
+
+    inp = cfg.input
+    used = {"DAPI": inp.dapi_channel, "ICP8": inp.vrc_channel, "marker": inp.neuron_channel}
+    bad = {k: c for k, c in used.items() if c is not None and c >= n_channels}
+    if bad:
+        raise ConfigError(
+            f"{name} has {n_channels} channel(s) (0 to {n_channels - 1}), but its settings use "
+            + ", ".join(f"channel {c} for {k}" for k, c in bad.items())
+            + ". Set its channels: Images tab, right-click the image > Set channels..., or Settings tab, "
+            "step 0 (terminal: recap settings set input.dapi_channel=N --image IMAGE)."
+        )
+
+
 def process_channels(cfg: PipelineConfig, img: np.ndarray) -> Result:
     """Process a loaded (channel, y, x) array using the channel indices from cfg.input."""
+    check_channels(cfg, len(img))
     n_idx = cfg.input.neuron_channel
     return process_image(
         cfg, img[cfg.input.dapi_channel], img[cfg.input.vrc_channel], img[n_idx] if n_idx is not None else None
@@ -162,8 +183,108 @@ def process_channels(cfg: PipelineConfig, img: np.ndarray) -> Result:
 
 
 def process_file(cfg: PipelineConfig, path: Path) -> Result:
-    """Load one image file (with exclude_regions blanked) and process it."""
-    return process_channels(cfg, load_channels(path, cfg.input.exclude_regions))
+    """Load one image file (with exclude_regions blanked) and count it (the workspace's pipeline)."""
+    img = load_channels(path, cfg.input.exclude_regions)
+    check_channels(cfg, len(img), Path(path).name)
+    return count_image(cfg, img, Path(path).name)
+
+
+# The pipeline module that counts images, when it is not recap's own (recap.modules): set by the
+# runner for a workspace's run (use_pipeline), else None.
+_PIPELINE: dict = {"fn": None, "fingerprint": "", "method": "hsv1-nuclei"}
+
+
+@contextlib.contextmanager
+def use_pipeline(fn, fingerprint: str, method: str | None = None):
+    """Count with a module's method while inside: fn(cfg, channels, name) -> Result
+    (modules.manager.ModuleCounter); fn None: recap's own pipeline."""
+    before = dict(_PIPELINE)
+    _PIPELINE.update(fn=fn, fingerprint=fingerprint, method=method or _PIPELINE["method"])
+    try:
+        yield
+    finally:
+        _PIPELINE.update(before)
+
+
+def count_image(cfg: PipelineConfig, img: np.ndarray, name: str = "image") -> Result:
+    """Count one loaded image: recap's own pipeline, or the workspace's pipeline module."""
+    fn = _PIPELINE["fn"]
+    if fn is None:
+        return process_channels(cfg, img)
+    return fn(cfg, img, name)
+
+
+def _count_one(p: Path, cfg: PipelineConfig, fn, model_root: str | None = None):
+    """Load and count one image: (Result, image shape, image QC). Also run in worker processes."""
+    if model_root:
+        from recap.modelpath import use_model_root
+
+        use_model_root(Path(model_root))
+    img = load_channels(p, cfg.input.exclude_regions)
+    check_channels(cfg, len(img), Path(p).name)
+    with use_pipeline(fn, _PIPELINE["fingerprint"]):
+        res = count_image(cfg, img, Path(p).name)
+    return res, list(img.shape), image_qc(cfg, res, img)
+
+
+def _counted(paths, settings, cache, jobs, model_root, cancel):
+    """(i, path, (Result, shape, qc) or the exception) for each image, in order; images counted in
+    `jobs` worker processes when jobs > 1 (stops submitting new ones when cancel() is True)."""
+    fn = _PIPELINE["fn"]
+    if jobs <= 1 or len(paths) - len(cache) <= 1:
+        for i, p in enumerate(paths, 1):
+            if cancel is not None and cancel():
+                yield i, p, None
+                return
+            cfg = settings(p)
+            try:
+                with span("image {name}", name=Path(p).name, method=cfg.segmentation.method):
+                    if p in cache:  # (from the spot check)
+                        img = load_channels(p, cfg.input.exclude_regions)
+                        yield i, p, (cache[p], list(img.shape), image_qc(cfg, cache[p], img))
+                        continue
+                    out = _count_one(p, cfg, fn)
+            except Exception as e:  # noqa: BLE001  (keep the batch going)
+                log.exception("Failed on %s", p)
+                out = e
+            yield i, p, out
+        return
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+
+    broken = False
+
+    log.info("Counting %d image(s) in %d worker processes", len(paths), jobs)
+    with ProcessPoolExecutor(max_workers=jobs, mp_context=mp.get_context("spawn")) as ex:
+        futures = {}
+        for p in paths:
+            if p not in cache:
+                futures[p] = ex.submit(_count_one, p, settings(p), fn, model_root)
+        for i, p in enumerate(paths, 1):
+            if cancel is not None and cancel():
+                for f in futures.values():
+                    f.cancel()
+                yield i, p, None
+                return
+            cfg = settings(p)
+            try:
+                if p in cache:
+                    img = load_channels(p, cfg.input.exclude_regions)
+                    out = (cache[p], list(img.shape), image_qc(cfg, cache[p], img))
+                elif broken:
+                    out = _count_one(p, cfg, fn)
+                else:
+                    try:
+                        out = futures[p].result()
+                    except BrokenProcessPool:  # (a worker died: out of memory, killed...): go on here
+                        log.warning("The worker processes stopped; counting the remaining images one at a time")
+                        broken = True
+                        out = _count_one(p, cfg, fn)
+            except Exception as e:  # noqa: BLE001
+                log.error("Failed on %s: %r", p, e)
+                out = e
+            yield i, p, out
 
 
 def run_batch(
@@ -176,6 +297,9 @@ def run_batch(
     cancel: Callable[[], bool] | None = None,
     settings_for: Callable[[Path], Any] | None = None,
     image_dir: Callable[[Path], Path] | None = None,
+    jobs: int = 1,
+    manual_counts: Callable[[Path], int] | None = None,
+    model_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Process every image and write the per-image and batch outputs into out_dir (per-image
     outputs into image_dir(path) instead, if given: a workspace's processed/.../<image>/).
@@ -183,26 +307,33 @@ def run_batch(
     progress(i, n, path, info) is called after each image (info is that image's summary, or
     {"error": ...}); if cancel() returns True the batch stops before the next image and the
     outputs of the images already done are still written. settings_for(path) gives an image's
-    own settings (a levels.Resolved: workspace / batch / image levels); None = cfg for all."""
+    own settings (a levels.Resolved: workspace / batch / image levels); None = cfg for all.
+    jobs > 1: images are counted in that many worker processes at once (each loads its own copy
+    of the model, so memory use grows with jobs); outputs are still written here, in order.
+    manual_counts(path): how many manual counts the image has (the summary's manual_counts)."""
     cache = cache or {}
     base_cfg = cfg
     images_log, tables = [], []
-    for i, p in enumerate(paths, 1):
-        if cancel is not None and cancel():
+    resolved_of: dict[Path, Any] = {}
+
+    def settings(p: Path) -> PipelineConfig:
+        if p not in resolved_of:
+            resolved_of[p] = settings_for(p) if settings_for is not None else None
+        return resolved_of[p].cfg if resolved_of[p] is not None else base_cfg
+
+    for i, p, counted in _counted(paths, settings, cache, jobs, str(model_root) if model_root else None, cancel):
+        if counted is None:
             log.warning("Batch cancelled after %d of %d image(s)", i - 1, len(paths))
             images_log.append({"cancelled": [str(q) for q in paths[i - 1 :]]})
             break
-        resolved = settings_for(p) if settings_for is not None else None
-        cfg = resolved.cfg if resolved is not None else base_cfg
-        try:
-            img = load_channels(p, cfg.input.exclude_regions)
-            res = cache[p] if p in cache else process_channels(cfg, img)  # cache: from the spot check
-        except Exception as e:  # keep the batch going
-            log.exception("Failed on %s", p)
-            images_log.append({"image": str(p), "error": repr(e)})
+        resolved = resolved_of.get(p)
+        cfg = settings(p)
+        if isinstance(counted, Exception):
+            images_log.append({"image": str(p), "error": repr(counted)})
             if progress:
                 progress(i, len(paths), p, images_log[-1])
             continue
+        res, shape, qc = counted
         outputs = {}
         folder = image_dir(p) if image_dir is not None else out_dir
         folder.mkdir(parents=True, exist_ok=True)
@@ -246,7 +377,9 @@ def run_batch(
         images_log.append(
             {
                 "image": str(p),
-                "shape": list(img.shape),
+                "counting_method": _PIPELINE["method"],
+                "manual_counts": manual_counts(p) if manual_counts is not None else None,
+                "shape": shape,
                 "n_nuclei": len(table),
                 "n_infected": n_inf,
                 "n_uninfected": n_uninf,
@@ -255,9 +388,9 @@ def run_batch(
                 "n_fragment_merges": len(res.merges),
                 "n_filtered": n_excl,
                 **{f"n_excluded_{k}": res.n_excluded.get(k, 0) for k in EXCLUSION_REASONS},
-                **image_qc(cfg, res, img),
+                **qc,
                 "settings": resolved.label if resolved is not None else "settings file",
-                "settings_hash": settings_hash(cfg),
+                "settings_hash": settings_hash(cfg, _PIPELINE["fingerprint"]),
                 "overridden": resolved.overridden if resolved is not None else [],
                 "settings_reason": resolved.reason if resolved is not None else None,
                 "outputs": outputs,

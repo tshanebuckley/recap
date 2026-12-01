@@ -23,10 +23,11 @@ the most specific level wins.
 - image: corrections for a valid image whose staining is weaker or uneven. Needs a reason, and is
   marked in every output (image_summary: settings, overridden), so it is never hidden.
 
-What a level may change: the recovery, segmentation, fragment, infection and filter settings, and
-the regions to blank (input.exclude_regions). The model (segmentation.method, stardist_model,
-cellpose_model) stays the same for the whole workspace, so results remain comparable and model
-versions can be compared.
+What a level may change: the recovery, segmentation, fragment, infection and filter settings, the
+regions to blank (input.exclude_regions) and which channel holds which stain (input.dapi_channel,
+input.vrc_channel, input.neuron_channel: images exported with their channels in another order).
+The model (segmentation.method, stardist_model, cellpose_model) stays the same for the whole
+workspace, so results remain comparable and model versions can be compared.
 """
 
 from __future__ import annotations
@@ -42,24 +43,37 @@ from recap.errors import ConfigError
 
 LEVELS = ("workspace", "batch", "image")
 SECTIONS = ("normalization", "segmentation", "fragments", "measurement", "filters")
-INPUT_KEYS = ("exclude_regions",)
+INPUT_KEYS = ("exclude_regions", "dapi_channel", "vrc_channel", "neuron_channel")
+CHANNEL_KEYS = ("input.dapi_channel", "input.vrc_channel", "input.neuron_channel")
 FIXED = ("segmentation.method", "segmentation.stardist_model", "segmentation.cellpose_model")
+
+
+MODULES = "modules"  # modules.<module>.<option>: settings of counting methods from modules
 
 
 def allowed(key: str) -> bool:
     if key in FIXED or "." not in key:
         return False
     section, name = key.split(".", 1)
+    if section == MODULES:  # any option of any module (the module checks it); not its model version
+        return "." in name and not name.endswith(".model")
     return section in SECTIONS or (section == "input" and name in INPUT_KEYS)
 
 
 def get_path(d: dict, key: str) -> Any:
     section, name = key.split(".", 1)
+    if section == MODULES:
+        module, option = name.split(".", 1)
+        return (d.get(MODULES) or {}).get(module, {}).get(option)
     return d.get(section, {}).get(name)
 
 
 def set_path(d: dict, key: str, value: Any) -> None:
     section, name = key.split(".", 1)
+    if section == MODULES:
+        module, option = name.split(".", 1)
+        d.setdefault(MODULES, {}).setdefault(module, {})[option] = value
+        return
     d.setdefault(section, {})[name] = value
 
 
@@ -69,9 +83,12 @@ def check_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
     if bad:
         raise ConfigError(
             f"These settings cannot be set per workspace, batch or image: {', '.join(bad)}. Allowed: "
-            f"{', '.join(SECTIONS)} sections and input.exclude_regions (not the model)."
+            f"{', '.join(SECTIONS)} sections, input.exclude_regions and the channels "
+            f"(input.dapi_channel, input.vrc_channel, input.neuron_channel); not the model."
         )
-    d: dict[str, Any] = {"input": {}}
+    # The channels must differ in the combined settings (Workspace checks those); here the other
+    # channels get stand-ins, so setting one channel is not compared with the defaults.
+    d: dict[str, Any] = {"input": {k.split(".")[1]: 10_000 + i for i, k in enumerate(CHANNEL_KEYS[:2])}}
     for k, v in overrides.items():
         set_path(d, k, v)
     try:
@@ -90,7 +107,11 @@ def flatten(entry: dict[str, Any] | None) -> dict[str, Any]:
     Its note, reason, by and date are left out."""
     out: dict[str, Any] = {}
     for section, values in (entry or {}).items():
-        if isinstance(values, dict):
+        if section == MODULES and isinstance(values, dict):
+            for module, opts in values.items():
+                for name, v in (opts or {}).items():
+                    out[f"{MODULES}.{module}.{name}"] = list(v) if isinstance(v, tuple) else v
+        elif isinstance(values, dict):
             for name, v in values.items():
                 out[f"{section}.{name}"] = list(v) if isinstance(v, tuple) else v
     return out
@@ -99,7 +120,7 @@ def flatten(entry: dict[str, Any] | None) -> dict[str, Any]:
 def nest(values: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Flat values as recap.yaml sections, in the order of the settings file."""
     out: dict[str, dict[str, Any]] = {}
-    order = ("input", *SECTIONS)
+    order = ("input", *SECTIONS, MODULES)
     for k in sorted(values, key=lambda k: (order.index(k.split(".")[0]) if k.split(".")[0] in order else 99, k)):
         set_path(out, k, values[k])
     return out
@@ -150,12 +171,19 @@ def diff(base: PipelineConfig, changed: PipelineConfig, keys: list[str]) -> dict
     return {k: get_path(b, k) for k in keys if get_path(a, k) != get_path(b, k)}
 
 
-def settings_hash(cfg: PipelineConfig) -> str:
-    """Fingerprint of everything that changes an image's counts (channels, blanked regions, model,
-    and every section a level may change). A result whose fingerprint differs from the image's
-    current settings is out of date."""
+def settings_hash(cfg: PipelineConfig, pipeline: str = "") -> str:
+    """Fingerprint of everything that changes an image's counts with one method: channels,
+    blanked regions, model, every section a level may change and, for a module's method
+    (pipeline: modules.ModuleManager.fingerprint, "module:pipeline=version:hash"), that module and
+    its own settings. Other modules' settings are left out, so changing them leaves this method's
+    results up to date. A result whose fingerprint differs from the image's current one is out of date."""
     d = cfg.model_dump(mode="json")
     d["segmentation"] = cfg.segmentation.resolved().model_dump(mode="json")  # derived values filled in, as run
     keep = {k: d[k] for k in SECTIONS}
     keep["input"] = {k: d["input"][k] for k in ("dapi_channel", "vrc_channel", "neuron_channel", "exclude_regions")}
+    if pipeline:
+        keep["pipeline_module"] = pipeline
+        module = pipeline.split("=", 1)[0].split(":", 1)[0]
+        if (d.get(MODULES) or {}).get(module):
+            keep["module_settings"] = d[MODULES][module]
     return hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:16]

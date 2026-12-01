@@ -1,7 +1,7 @@
 """The recap panel: the workspace, its images, running recap, and the two ways to work on an image.
 
     Workspace: <folder>   [Open...] [New...]
-    table of images: batch, recap's count, up to date?, manual counts, corrected mask, own settings
+    table of images: batch, the active method's count, up to date?, manual counts, corrected mask, own settings
     [Run selected] [Run out-of-date] [Run all]      [Open image] [Set batch...] [Summary] [More]
     (banner: this image is out of date  [Run this image])
     ( Manual | Guided )
@@ -58,7 +58,7 @@ def _is_mask(name: str) -> bool:
 
 
 class RecapPanel(QWidget):
-    COLUMNS = ["image", "batch", "recap (VRC+)", "state", "manual (by)", "corrected", "own settings", "QC"]
+    COLUMNS = ["image", "batch", "recap (VRC+)", "state", "manual (by)", "counts", "corrected", "own settings", "QC"]
 
     def __init__(self, napari_viewer, modes: bool = True, guided: GuidedPage | None = None):
         """modes=False: no Manual/Guided switch (the recap window has its own tabs and passes its
@@ -98,7 +98,10 @@ class RecapPanel(QWidget):
         lay.addWidget(self.filter)
         self.table = C.table(self.COLUMNS, multi=True)
         self.table.doubleClicked.connect(lambda *_: self.open_selected())
-        self.table.setToolTip("Double-click an image to open it. Ctrl/Shift-click to select several.")
+        self.table.setToolTip("Double-click an image to open it. Ctrl/Shift-click to select several; "
+                              "right-click for more.")  # fmt: skip
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
         lay.addWidget(self.table)
         row = QHBoxLayout()
         self.run_buttons = []
@@ -122,7 +125,7 @@ class RecapPanel(QWidget):
         lay.addWidget(self.bar)
         row = QHBoxLayout()
         for label, fn, tip in (
-            ("Open image", self.open_selected, "Show the image with recap's outlines"),
+            ("Open image", self.open_selected, "Show the image with the outlines of the method in the top bar"),
             ("Set batch...", self.set_batch, "Put the selected images in a staining batch (they share settings)"),
             ("Summary", self.show_summary, "Everything recorded for the selected image"),
         ):
@@ -148,6 +151,7 @@ class RecapPanel(QWidget):
             ("Export settings file...", self.export_settings),
             ("Import settings file...", self.import_settings),
             ("Rescan folder", self.rescan),
+            ("Uninstall recap...", self.uninstall_app),
         ):
             menu.addAction(label, fn)
         more.setMenu(menu)
@@ -272,10 +276,16 @@ class RecapPanel(QWidget):
               f"{r['n_nuclei']} ({r['n_infected']})" if r["n_nuclei"] is not None else "-",
               r["state"],
               f"{r['manual_nuclei']} ({r['counted_by']})" if r["manual_counts"] else "-",
-              r["edited_masks"] or "-", "yes" if r["own_settings"] else "", r["qc_flags"] or ""]
+              str(r["manual_counts"]), r["edited_masks"] or "-", "yes" if r["own_settings"] else "",
+              r["qc_flags"] or ""]
              for r in rows],
             [r["sha256"] for r in rows],
         )  # fmt: skip
+        method = ws.active_method()
+        head = "recap (VRC+)" if method == "hsv1-nuclei" else f"{method} (VRC+)"
+        self.table.horizontalHeaderItem(2).setText(head)
+        self.table.horizontalHeaderItem(2).setToolTip(f"Counts by the active counting method, {method} (top bar)")
+        self.table.horizontalHeaderItem(5).setToolTip("How many manual counts the image has (by anyone)")
         for i, r in enumerate(rows):
             if r["state"] == "ignored":
                 for c in range(self.table.columnCount()):
@@ -315,6 +325,108 @@ class RecapPanel(QWidget):
             self.say(f"{len(done)} image(s) back in the workspace.")
         C.STATE.changed()
 
+    def _table_menu(self, pos) -> None:
+        """Right-click on the images table: what can be done with the clicked or selected images."""
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():  # right-clicked another row: that row only
+            self.table.clearSelection()
+            self.table.selectRow(item.row())
+        self.table_menu().exec(self.table.viewport().mapToGlobal(pos))
+
+    def table_menu(self) -> QMenu:
+        shas = self.selected_shas()
+        ws = C.STATE.workspace
+        one = len(shas) == 1
+        rows = {r["sha256"]: r for r in ws.status()}
+        ignored = [s for s in shas if rows.get(s, {}).get("state") == "ignored"]
+        menu = QMenu(self)
+        n = "" if one else f" ({len(shas)} images)"
+        actions = [
+            ("Open", self.open_selected, one),
+            (f"Run{n}", lambda: self.run_images("selected"), not ignored),
+            None,
+            (f"Set batch...{n}", self.set_batch, True),
+            (f"Set channels...{n}", self.set_channels, True),
+            ("Stop ignoring" if ignored else "Ignore", lambda: self.set_ignored(not ignored), True),
+            None,
+            ("Summary", self.show_summary, one),
+            ("Count in Fiji", lambda: self.count_in_fiji(shas[0]), one and not ignored),
+            ("Show image file in its folder", lambda: self.reveal(shas[0], "file"), one),
+            ("Open output folder", lambda: self.reveal(shas[0], "outputs"), one),
+            ("Copy path" + ("s" if not one else ""), self.copy_paths, True),
+            None,
+            (f"Delete...{n}", self.delete_selected, True),
+        ]
+        for a in actions:
+            if a is None:
+                menu.addSeparator()
+                continue
+            label, fn, enabled = a
+            act = menu.addAction(label, fn)
+            act.setEnabled(enabled)
+        return menu
+
+    def set_channels(self) -> None:
+        from recap.gui.dialogs import ChannelsDialog
+
+        shas = self.selected_shas()
+        if not shas:
+            return self.say("Select images in the table first.")
+        try:
+            d = ChannelsDialog(C.STATE.workspace, shas, self)
+        except (RecapError, ValueError, OSError) as e:
+            return self.say(str(e))
+        if d.exec():
+            self._settings_changed(shas)
+            self.say("Channels set. " + "; ".join(d.said) + ". Run the out-of-date images to count them again.")
+
+    def _settings_changed(self, shas: list[str]) -> None:
+        self.refresh()
+        C.STATE.changed()
+        if C.STATE.sha is not None:  # its channels may have changed (it may be in the batch)
+            self.guided.resolved = None
+            self.open_image(C.STATE.sha, keep_view=True)
+
+    def reveal(self, sha: str, what: str) -> None:
+        """Show an image's raw file (its folder) or its output folder in the file manager."""
+        ws = C.STATE.workspace
+        folder = ws.image_path(sha).parent if what == "file" else ws.image_folder(sha)
+        if not folder.is_dir():
+            return self.say(f"{folder} does not exist yet (run the image first).")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def copy_paths(self) -> None:
+        from qtpy.QtWidgets import QApplication
+
+        paths = [str(C.STATE.workspace.image_path(s)) for s in self.selected_shas()]
+        QApplication.clipboard().setText("\n".join(paths))
+        self.say(f"Copied {len(paths)} path(s).")
+
+    def delete_selected(self) -> None:
+        """Delete the selected images (moved aside to recap-data/deleted/; same as recap delete)."""
+        from recap.gui.dialogs import DeleteDialog
+
+        ws, shas = C.STATE.workspace, self.selected_shas()
+        if not shas:
+            return self.say("Select images in the table first.")
+        if not DeleteDialog(ws, shas, self).exec():
+            return
+        if C.STATE.sha in shas:
+            self.viewer.layers.clear()
+            C.STATE.sha = None
+            for fn in C.STATE.on_open:
+                fn(None)
+        try:
+            dest = ws.delete_images(shas)
+        except (RecapError, OSError) as e:
+            self.refresh()
+            return self.say(f"Not deleted: {e}")
+        self.refresh()
+        C.STATE.changed()
+        self.say(f"{len(shas)} image(s) deleted: moved to {ws.rel(dest)} (with deleted.json).")
+
     def selected_shas(self) -> list[str]:
         rows = sorted({i.row() for i in self.table.selectedItems()})
         return [self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) for r in rows]
@@ -343,21 +455,19 @@ class RecapPanel(QWidget):
         from recap.gui.app import add_layers
         from recap.gui.data import view_from_workspace
 
-        if sha != C.STATE.sha and not self.confirm_leave():
+        if (sha != C.STATE.sha or keep_view) and not self.confirm_leave():  # (keep_view: the same image again)
             return
         try:
             view = view_from_workspace(C.STATE.workspace, sha)
         except (RecapError, ValueError) as e:
             return self.say(str(e))
-        camera = (
-            (self.viewer.camera.center, self.viewer.camera.zoom)
-            if keep_view and hasattr(self.viewer, "camera")
-            else None
-        )
+        scene = getattr(self.viewer, "scene", None)  # (napari 0.9+: viewer.scene.camera)
+        cam = scene.camera if scene is not None and hasattr(scene, "camera") else getattr(self.viewer, "camera", None)
+        camera = (cam.center, cam.zoom) if keep_view and cam is not None else None
         self.viewer.layers.clear()
         add_layers(self.viewer, view)
         if camera is not None:
-            self.viewer.camera.center, self.viewer.camera.zoom = camera
+            cam.center, cam.zoom = camera
         C.STATE.sha = sha
         for fn in C.STATE.on_open:
             fn(sha)
@@ -638,6 +748,30 @@ class RecapPanel(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(res.out / "report.md")))
 
         C.run_in_background(ws.report, done, lambda e: self.say(f"No report: {e}"))
+
+    def uninstall_app(self) -> None:
+        """Uninstall recap (same as `recap uninstall`), then close the app so its folder can go."""
+        from qtpy.QtWidgets import QApplication
+
+        from recap import uninstall as u
+        from recap.gui.dialogs import UninstallDialog
+
+        d = UninstallDialog(self)
+        if not d.exec():
+            return
+        p = d.plan()
+        win = self.window()
+        if p.install is not None and hasattr(win, "confirm_leave") and not win.confirm_leave():
+            return  # (unsaved work: saved, discarded or stayed)
+        try:
+            done = u.uninstall(p)
+        except (RecapError, OSError) as e:
+            return self.say(f"Not uninstalled: {e}")
+        if p.install is None:
+            return self.say("; ".join(done) or "Nothing to remove.")
+        QMessageBox.information(self, "recap", "recap is uninstalled; it closes now.\n\n" + "\n".join(done))
+        self.uninstalled = True
+        QApplication.instance().quit()
 
     def closeEvent(self, event):  # noqa: N802 (Qt name)
         if self._fiji is not None:

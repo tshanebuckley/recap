@@ -43,7 +43,7 @@ def test_run_log_is_closed_after_a_run(write_config, synth_dir):
     from recap import run_pipeline
 
     run_pipeline(write_config(BASE))
-    assert not logging.getLogger("recap").handlers
+    assert not [h for h in logging.getLogger("recap").handlers if isinstance(h, logging.FileHandler)]
     import shutil
 
     shutil.rmtree(synth_dir / "processed" / "runs")

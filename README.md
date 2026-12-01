@@ -1,4 +1,4 @@
-# recap 5.3.5
+# recap 5.6.0
 
 **recap: Reconstruction of Cellular Architecture and Phenotypes**
 
@@ -18,7 +18,17 @@ pushed to the rim by replication compartments are still found whole. Each nucleu
 VRC+ or VRC−, filtered (focus, shape, size, image border) and written to tables with a full
 run log, per-image QC warnings and a count range. Manual counts (in Fiji, which recap opens, or
 by clicking in recap's app) are compared with one or more segmentation methods. Hand-corrected
-masks are used to tune the settings and to train new model versions.
+counts are used to tune the settings of the unsupervised steps; hand-corrected masks, later, to
+train new model versions.
+
+recap is **modular**: that counting is the built-in module `hsv1-nuclei`, which every install
+has. Further modules add analyses or other ways of counting; each workspace pins the exact
+versions it uses in a lock file, and modules can be shared on GitHub or as files for computers
+without internet. An optional **assistant** answers questions about a workspace, makes changes
+only after you agree, and can write new modules (enabled automatically when their tests pass,
+or after you review them: you choose when it starts). By default it uses a built-in open model
+that runs on your computer, offline; Claude, Microsoft 365 Copilot, Azure OpenAI, OpenAI,
+Gemini or Ollama can be chosen instead.
 
 A **workspace** is a folder of images with one settings file, `recap.yaml`, and one database,
 `recap-data/recap.db`. The command line and the app work on the same workspace and call the same
@@ -37,14 +47,21 @@ recap count IMG...               # count by hand in Fiji; counts go into the wor
 recap import-counts IMG [FILE]   # add counts made in plain Fiji (Cell Counter XML, Multi-point CSV, totals)
 recap report [FOLDER]            # recap vs manual counts across all images (or RUN_DIR... -m FILE)
 recap compare RUN_A RUN_B        # two runs, image by image, with overlays
-recap tune [FOLDER]              # better settings, scored against corrected masks (--apply-to)
+recap tune [FOLDER]              # better settings, scored against your manual counts (--apply-to)
 recap train [FOLDER]             # a new model version from corrected masks
 recap models list|compare|use    # versions, their scores, and which one the workspace uses
 recap models export|import       # StarDist weights as a .zip, to share or reuse
 recap fiji set|check|show|unset  # the Fiji recap opens for counting
 recap add FILES/FOLDERS [--batch NAME]  # copy images into the workspace, into a batch
 recap ignore [PATH...] / unignore PATH...  # leave images or folders out (.recapignore); no PATH: list
+recap delete IMG...              # take images out for good (moved to recap-data/deleted/, recoverable)
+recap threshold IMG -c N         # Otsu threshold + watershed on a channel or a merge (-c N -c M --weight-channel M)
+recap modules list|add|run|lock|sync|new|test|release|export|import|publish   # modules (docs/modules.md)
+recap ai setup|login|policy|chat|drafts   # the assistant: which AI, sign-in, what it may see, chat, its module drafts
+recap run --method NAME|all --jobs N   # count with another (or every) method; N images at a time
 recap gui [FOLDER]               # desktop app: everything above, plus counting, outlines and settings
+recap uninstall                  # remove the installed program, icons, Apps entry (never workspaces)
+recap --log-level DEBUG COMMAND  # more messages in the terminal (also RECAP_LOG_LEVEL); logs: see below
 recap desktop-icon               # desktop icon that opens the app
 recap template FILE              # a commented settings file to start workspaces from (init --from)
 recap --version
@@ -61,6 +78,7 @@ the command for every button in the app. **New to recap? Start with the
 | `src/recap/` | The package: library modules plus a thin command line (`cli.py`) |
 | `docs/guide/` | **User guide**: the workflow step by step, organised by the test plan's user stories |
 | `docs/pipeline.md` | **How recap counts**: each step of the pipeline, and the recovery step in detail |
+| `docs/modules.md` | **Writing modules**: the module format, the API, skill files, tests, versions and sharing |
 | `docs/architecture.md` | Module map and the library interface (for a GUI or scripts) |
 | `docs/output_columns.md` | Every column of every output CSV |
 | `docs/gui.md` | The desktop app: running it, code layout, next steps, useful napari plugins |
@@ -83,7 +101,7 @@ the command for every button in the app. **New to recap? Start with the
 | Linux x86-64 | Supported; developed and validated here |
 | Windows 10/11 (x64), native | Supported (pixi or pip). StarDist/TensorFlow come from PyPI on Windows |
 | Windows via WSL2 | Supported: it is Linux. Keep images in the Linux filesystem (`~/data`), not `/mnt/c` |
-| Mac with Apple silicon (M1–M4) | Supported, including counting in Fiji (Fiji runs as its own program; see [Fiji](#fiji)) |
+| Mac with Apple silicon (M1 or later), macOS 13.3 or later | Supported, including counting in Fiji (Fiji runs as its own program; see [Fiji](#fiji)) |
 | Intel Mac, Windows on ARM | Not supported (no TensorFlow 2.21 builds); Cellpose alone may work |
 
 Windows and macOS are tested by CI only; the real-image validation was done on Linux.
@@ -138,12 +156,18 @@ use `pixi shell -e cellpose` or `pixi run -e cellpose ...` as above. On Windows,
 
 For computers without pixi or internet: each GitHub Release has one zip per system
 (`recap-<version>-win-64.zip`, `-osx-arm64.zip`, `-linux-64.zip`, about 1.4 GiB each) with
-everything except Fiji, including the StarDist model. Copy the zip to the drive, unzip it on the
-target computer and double-click **Install recap.bat** (Windows) or **Install recap.command**
-(Mac), or run `./install.sh` (Linux). It installs into the user's folder without administrator
-rights, puts a recap icon on the desktop, and takes a few minutes. It needs about 12 GB free
-while installing (7 GB once installed). Build a bundle yourself with `pixi run bundle win-64`
-(or `osx-arm64`, `linux-64`; any system can build any of them), into `dist/`.
+everything except Fiji, including the StarDist model, and the assistant's built-in AI model as two
+more files (`Qwen_Qwen3.5-4B-Q4_K_M.gguf.part1of2`, `.part2of2`, 1.4 GiB each: one file would be
+over GitHub's 2 GiB limit). Copy the zip and the two parts to the drive, put them in one folder on
+the target computer, unzip the zip there and double-click **Install recap.exe** (Windows; publisher Shane Buckley, not yet
+signed, so Windows asks: More info > Run anyway) or **Install recap.command** (Mac), or run
+`./install.sh` (Linux). It installs into the user's folder without administrator
+rights, puts a recap icon on the desktop, installs the AI model from the parts next to the
+bundle (if they are there), checks that llama-server runs (and, with the model, that it answers),
+and takes a few minutes. It needs about 12 GB free while installing (7 GB once installed, plus
+3 GB for the AI model). Build a bundle yourself with `pixi run bundle win-64` (or `osx-arm64`,
+`linux-64`; any system can build any of them) and the model's parts with `pixi run bundle
+ai-model`, into `dist/`.
 
 ### pip + venv (tested with Python 3.13 on Linux)
 
@@ -397,19 +421,26 @@ on images of varying quality.
 
 ## Tuning and training
 
-Correct recap's outlines in the app (**Fix outlines** tab: Draw new, Delete, Split, Merge; then
-**Save corrected mask**). Corrected masks are the reference for:
+Tuning comes first and needs only manual counts (in Fiji, by clicking in the app, or imported):
 
 ```bash
 recap tune --trials 30 --apply-to workspace   # best settings into recap.yaml (or batch:NAME); the app: Tuning > Apply
+```
+
+Then correct recap's outlines in the app (**Fix outlines** tab: Draw new, Delete, Split, Merge;
+then **Save corrected mask**). Corrected masks are what training learns from:
+
+```bash
 recap train --epochs 20                       # new StarDist version -> recap-data/models/stardist/vN
 recap train --start v1                        # continue from an earlier version
 recap models compare                          # every version on the same images
 recap models use v2                           # segment the workspace with v2 (the app: Use selected version)
 ```
 
-Tuning tries combinations of the VRC weight, StarDist threshold, fragment merging and the
-focus / circularity / border filters, and scores each by matching nuclei to the corrected masks.
+Tuning tries combinations of the settings of the unsupervised steps (VRC weight, StarDist's or
+the classical method's thresholds, fragment merging, the focus / circularity / border filters and,
+when the counts recorded VRC+, the infection call) and scores each by how far recap's counts are
+from the manual ones: nuclei as a % of the manual count, plus % VRC+ in percentage points.
 Training fine-tunes on the corrected masks and saves a new version; versions are never overwritten,
 and each records what it was trained on and its validation score. `recap models use` writes the
 chosen version into recap.yaml, which makes every result out of date until the images are run
@@ -465,27 +496,132 @@ pixi run recap desktop-icon              # desktop icon that opens the app
 ![The recap window](docs/images/window.png)
 
 One window: the image on the left (drawn by [napari](https://napari.org), with only what
-counting and correcting need), and four tabs on the right. Ctrl+1 to Ctrl+4 switch tabs; Ctrl+Z
-undoes the last point or outline edit. The [user guide](docs/guide/README.md) shows each tab
+counting and correcting need), and six tabs on the right. Ctrl+1 to Ctrl+6 switch tabs; Ctrl+Z
+undoes the last point or outline edit. Under the image: the **Show** bar (a lock that stops
+panning and zooming, the outline width, each stain, brightness) and a legend of the colours. The [user guide](docs/guide/README.md) shows each tab
 with its buttons numbered.
 
 - **Top bar**: **Add images** (files or a folder; asks which batch, or makes a new one),
-  **Tuning and training** (their own window), and ◀ the image list ▶.
+  **Tuning and training** (their own window), **Modules**, **Assistant**, and ◀ the image
+  list ▶.
 - **Images**: the workspace (Open... / New..., recent workspaces), the image table (filter: out
   of date, not counted, no corrected mask), **Run selected / Run out-of-date / Run all**, Set
   batch, Summary, and More: batches, import counts, report, Fiji location, your name, edit
-  recap.yaml. A banner says when the open image's results are out of date, with **Run this image**.
+  recap.yaml. Right-click a row: open, run, set batch, set channels (which channel is DAPI / ICP8,
+  per image, batch or workspace), ignore, summary, count in Fiji, show its files, copy the path,
+  delete. A banner says when the open image's results are out of date, with **Run this image**.
+  Outlines are magenta for VRC+ nuclei and cyan for VRC−.
+- **Raw image**: every channel of the file, each with its own colour and brightness range; Otsu
+  threshold and watershed on one channel or on a merge of chosen channels (one weighted, like the
+  recovery step). **Open in new window** for a second screen.
+- **Masks**: the saved mask over the channels; VRC+ and VRC− nuclei on or off separately; outlines
+  over the whole image, or only the nuclei and what is inside them. Also in its own window.
 - **Count**: click = VRC−, Shift+click = VRC+, right-click removes a point; Undo, Save count;
   or count this image in Fiji instead.
 - **Fix outlines**: Draw new (drag around a missed nucleus), Delete, Split (drag a line across),
   Merge (click two pieces); Undo, Save corrected mask.
-- **Settings** (Guided): the image's settings in five steps with a live preview (VRC+ magenta,
+- **Settings** (Guided): the image's settings in six steps (the first: its channels) with a live preview (VRC+ magenta,
   VRC− cyan), saved to the workspace, the batch or this image.
 
 Each tab shows only its own layers; leaving a tab, an image or the app with unsaved work asks
 first. One copy of the app runs at a time. `recap gui --napari` opens the 4.3 layout (full
 napari with recap's docked panels) for anything the window does not cover. See
 [`docs/gui.md`](docs/gui.md).
+
+## Modules
+
+Every workspace has `recap-modules.yaml` (the modules it uses, and its active counting method)
+and `recap-modules.lock` (their exact versions, commits and content hashes, written by recap).
+New workspaces get the built-in `hsv1-nuclei`, so nothing changes until you add a module.
+
+**Counting methods.** Every pipeline of a module is a counting method next to recap's own; an
+image can be counted by several, and each keeps its own counts, states, outlines (in the image's
+`methods/<method>/` folder) and run folders. The app shows one at a time (top bar > **Method**),
+including its own settings in the Settings tab with a live preview, and its tuning and training;
+`recap run --method NAME` (or `all`) counts with others, `recap status --method NAME` shows
+them, and `recap report` compares every method with the manual counts. `recap run --jobs N`
+counts N images at once (worker processes; about N times the memory).
+
+**Corrected masks** carry your VRC+ / VRC- marks (Fix outlines > VRC+ / VRC-); unmarked nuclei
+keep recap's call. Analyses, the Masks tab and training use a mask together with the table that
+belongs to it: the corrected mask (measured by recap, with your marks), else the method's run.
+
+```bash
+recap modules list                                  # modules, versions, what each offers
+recap modules run hsv1-nuclei infection_summary     # an analysis; results in processed/.../modules/
+recap run --method otsu-count --jobs 2              # count with a module's method, 2 images at a time
+recap settings set modules.otsu-count.min_area=60   # a method's own settings (also --batch / --image)
+recap modules add github:OWNER/REPO --version ">=1.0,<2"   # or a git URL, a folder, a .recapmod file
+recap modules sync                                  # get exactly the locked versions (on another computer)
+recap modules export NAME / import FILE.recapmod    # without internet
+recap modules use-pipeline NAME                     # the active counting method (the app: top bar > Method)
+recap modules new NAME; recap modules test NAME; recap modules release NAME 1.0.0; recap modules publish NAME OWNER/REPO
+```
+
+The app has the same in **Modules** (top bar). Modules are Python code that runs on your
+computer: add them only from people you trust. Writing one: [`docs/modules.md`](docs/modules.md);
+using them: [guide page 9](docs/guide/09-modules-and-assistant.md).
+
+## Assistant
+
+**Assistant** (top bar), or `recap ai chat`, is a chat with an AI that reads the workspace
+through recap's own functions (settings, counts, measurements, modules). It asks before it
+changes settings or runs images. It can write a new module, or change one it wrote, as a draft
+(`modules/drafts/`): when it starts, recap asks whether to **enable it automatically once its
+tests pass** (no code review needed) or to **let you review it first** (then it also asks before
+running the draft's tests, since they run its code).
+
+```bash
+recap ai providers                           # the AIs and how each signs in
+recap ai model install [FILE]                # the built-in model (the default AI): the file or its first part, or download it
+recap ai model check                         # does the built-in AI work on this computer?
+recap ai setup --provider claude; recap ai login           # Claude: an Anthropic API key
+recap ai setup --provider copilot --tenant TENANT --client-id APP_ID; recap ai login --microsoft
+recap ai policy numbers                      # what the AI may see: numbers (default) | previews | anything
+recap ai chat [WORKSPACE]                    # or -m "one question"
+recap ai drafts list|review|enable|auto|discard   # modules it is writing
+```
+
+- **The built-in model** (the default): Qwen3.5-4B, an open model (Apache 2.0) run on your
+  computer by llama.cpp's `llama-server` (installed with recap). No account, no internet,
+  nothing leaves the computer; slower than the online AIs and less capable. Its 3 GB file comes
+  with each release as two parts that the installer installs, from a file or its first part
+  (`recap ai model install FILE`, e.g. from a USB stick), or by one download; its SHA-256 is
+  checked. `recap ai model check` (or Check it works in the app) starts it once and asks it a
+  question that needs one of recap's tools. Guide: US-46.
+- **Claude**: an Anthropic API key, or Claude through Azure (Microsoft Foundry). Claude.ai
+  subscriptions (such as Pitt's) cannot be used by other apps.
+- **Microsoft 365 Copilot**: a work account with a Copilot licence, and a one-time app
+  registration with admin consent by IT (guide, US-43). Copilot's API is a Microsoft preview and
+  reads text only, so recap runs the functions it asks for.
+- **Azure OpenAI / Foundry**, **OpenAI**, **Gemini** (`pip install "recap[gemini]"`), any
+  [Pydantic AI](https://ai.pydantic.dev) model, and **Ollama** (another way to run a model on
+  your computer).
+
+The first time, recap asks what the AI may see; the default is **numbers only** (counts,
+settings, measurements, image names), never images. Keys and sign-ins go to the system's
+password store. Chats are kept in the workspace's `recap-data/ai/sessions/`, and
+`recap-data/ai/enabled.jsonl` records how each module the assistant wrote was enabled. The
+assistant is built on [Pydantic AI](https://ai.pydantic.dev) and Pydantic AI Harness (skill
+files: recap's in `src/recap/ai/skills/`, plus each module's).
+
+## Logs
+
+Every command and the app print their start-up details in the terminal (version, where recap is
+installed, Python, system, the log file, where telemetry goes), and `gui`, `run`, `tune` and
+`train` also what they do. `--log-level DEBUG|INFO|WARNING` (or `RECAP_LOG_LEVEL`) changes how
+much. Everything is also kept in `logs/recap.log` in the user settings folder (Windows
+`%APPDATA%\recap`, Mac and Linux `~/.config/recap`), and each run has its own log in
+`processed/runs/<date>/`.
+
+Nothing is sent anywhere unless you name an OpenTelemetry server:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 recap gui   # messages and timings (runs, images, tuning trials)
+```
+
+recap uses Pydantic's Logfire SDK and structlog for this (`src/recap/logs.py`), with Logfire's own
+service switched off: any OpenTelemetry collector, Jaeger, Grafana or similar receives it.
 
 ## Using recap from Python
 
@@ -529,6 +665,15 @@ and commands.
 - Windows and macOS are covered by the test suite in CI, not by a real-image run; the app and
   desktop icons were checked on Linux.
 - 8-bit RGB exports limit intensity measurements; raw 16-bit channels are preferable.
+- The assistant was tested with scripted stand-ins for each AI, not with real accounts: the
+  Claude, OpenAI and Azure connections use Pydantic AI's own clients; the Microsoft 365 Copilot
+  connection follows Microsoft's preview Chat API and needs UPMC IT's app registration before it
+  can be tried. The built-in model's path was tested with the real `llama-server` (conda-forge
+  llama.cpp) on a tiny stand-in model, not with Qwen3.5-4B itself: how well it uses recap's tools,
+  and how fast it is on the lab PCs, still need a real run. AIs make mistakes: check their
+  numbers, and review modules whose results matter.
+- Publishing modules to GitHub was tested against a local repository; creating a GitHub
+  repository (`recap modules publish` the first time) has not been run against github.com.
 
 ## Acknowledgements
 

@@ -1,0 +1,11 @@
+name: TEMPLATE
+version: 0.1.0
+title: TEMPLATE_TITLE
+description: What this module computes, in one or two sentences.
+api: TEMPLATE_API
+recap: ">=5.6"
+entry: module.py
+requires: {}
+python: []
+skills: skills
+tests: tests

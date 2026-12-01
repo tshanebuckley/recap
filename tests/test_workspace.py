@@ -115,6 +115,8 @@ def _make_44_database(ws: Workspace, rows: list[tuple], notes: dict[str, str]) -
     con.execute("CREATE TABLE level_settings (id INTEGER PRIMARY KEY, level TEXT NOT NULL, target TEXT NOT NULL, "
                 "overrides JSON, reason TEXT, updated_by TEXT, updated_at TEXT)")  # fmt: skip
     con.execute("ALTER TABLE batches ADD COLUMN note TEXT")
+    con.execute("ALTER TABLE runs DROP COLUMN module")  # (5.6)
+    con.execute("ALTER TABLE masks DROP COLUMN vrc")
     for level, target, overrides, reason in rows:
         con.execute("INSERT INTO level_settings (level, target, overrides, reason, updated_by, updated_at) "
                     "VALUES (?, ?, ?, ?, 'ana', '2026-11-20T10:00:00')",

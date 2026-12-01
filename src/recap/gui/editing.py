@@ -61,20 +61,41 @@ class CountEdit:
 class OutlineEdit:
     """Corrections to a label image (one integer per nucleus, 0 = background)."""
 
-    def __init__(self, labels: np.ndarray):
+    def __init__(self, labels: np.ndarray, marks: dict[int, bool] | None = None):
         self.labels = np.asarray(labels).astype(np.int32, copy=True)
-        self._undo: list[np.ndarray] = []
+        self.marks: dict[int, bool] = dict(marks or {})  # a person's VRC+ (True) / VRC- (False) per nucleus
+        self._undo: list[tuple[np.ndarray, dict[int, bool]]] = []
         self.changed = False
 
     def _push(self) -> None:
-        self._undo = [*self._undo[-(UNDO_STEPS - 1) :], self.labels.copy()]
+        self._undo = [*self._undo[-(UNDO_STEPS - 1) :], (self.labels.copy(), dict(self.marks))]
         self.changed = True
 
     def undo(self) -> bool:
         if not self._undo:
             return False
-        self.labels = self._undo.pop()
+        self.labels, self.marks = self._undo.pop()
         return True
+
+    def mark(self, y: float, x: float, vrc: bool | None) -> int | None:
+        """Mark the nucleus at (y, x) VRC+ (True) or VRC- (False), or clear its mark (None:
+        recap's call again). Returns its label, or None if there is no nucleus there."""
+        lab = self.label_at(y, x)
+        if not lab:
+            return None
+        if self.marks.get(lab) is vrc or (vrc is None and lab not in self.marks):
+            return lab
+        self._push()
+        if vrc is None:
+            self.marks.pop(lab, None)
+        else:
+            self.marks[lab] = vrc
+        return lab
+
+    def current_marks(self) -> dict[int, bool]:
+        """The marks of nuclei that are still in the mask."""
+        present = set(np.unique(self.labels).tolist())
+        return {k: v for k, v in self.marks.items() if k in present}
 
     def label_at(self, y: float, x: float) -> int:
         r, c = int(round(y)), int(round(x))
@@ -144,7 +165,7 @@ class OutlineEdit:
                     self.labels[pieces == k] = nid
                     new_ids.append(nid)
         if new_ids:
-            self._undo = [*self._undo[-(UNDO_STEPS - 1) :], before]
+            self._undo = [*self._undo[-(UNDO_STEPS - 1) :], (before, dict(self.marks))]
             self.changed = True
         else:
             self.labels = before

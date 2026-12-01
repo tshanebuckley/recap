@@ -54,6 +54,11 @@ class Param:
 
 
 STEPS: list[tuple[str, list[Param]]] = [
+    ("0. Channels (which stain is in which channel)", [
+        Param("input.dapi_channel", "DAPI channel", "int", 0, 15, 1),
+        Param("input.vrc_channel", "ICP8 channel", "int", 0, 15, 1),
+        Param("input.neuron_channel", "Marker channel", "int", 0, 15, 1, nullable=True),
+    ]),
     ("1. Recovery (combined DAPI / ICP8 image)", [
         Param("normalization.vrc_weight", "ICP8 weight", "float", 0.1, 3.0, 0.05),
         Param("normalization.vrc_range", "ICP8 range (min, max)", "range", 0, 65535, 1, nullable=True),
@@ -80,6 +85,11 @@ STEPS: list[tuple[str, list[Param]]] = [
     ]),
 ]  # fmt: skip
 HELP = {  # tooltips: what each setting does, in plain words
+    "input.dapi_channel": "The image's channel with the DAPI (nuclear) stain, counting from 0. "
+    "The Raw image tab shows every channel with its number.",
+    "input.vrc_channel": "The image's channel with the ICP8 stain, counting from 0.",
+    "input.neuron_channel": "The marker channel (e.g. a neuron or cytoskeleton stain), measured around each "
+    "nucleus; off = none.",
     "normalization.vrc_weight": (
         "How much ICP8 adds to DAPI in the image the model sees. Raise it when infected nuclei have weak DAPI."
     ),
@@ -207,6 +217,7 @@ class GuidedPage(QWidget):
     """Guided mode of the recap panel (see the module docstring)."""
 
     saved = Signal(str, str)  # (sha of the image whose settings were saved, what was saved)
+    channels_changed = Signal(str)  # (sha): the image's channels were saved differently: show them again
 
     def __init__(self, viewer):
         super().__init__()
@@ -225,14 +236,17 @@ class GuidedPage(QWidget):
         inner = QWidget()
         inner_lay = QVBoxLayout(inner)
         self.rows: dict[str, _ParamRow] = {}
+        self.labels: dict[str, QLabel] = {}
         for step, params in STEPS:
             box = QGroupBox(step)
             form = QFormLayout(box)
             for p in params:
                 row = _ParamRow(p)
                 row.changed.connect(self.schedule)
+                row.changed.connect(self.show_changes)
                 self.rows[p.key] = row
                 label = QLabel(p.label)
+                self.labels[p.key] = label
                 label.setToolTip(HELP.get(p.key, ""))
                 form.addRow(label, row)
             inner_lay.addWidget(box)
@@ -245,18 +259,21 @@ class GuidedPage(QWidget):
         self.readout = QLabel("")
         self.readout.setWordWrap(True)
         lay.addWidget(self.readout)
+        self.changes = QLabel("")  # what is changed and not saved, and what that means
+        self.changes.setWordWrap(True)
+        lay.addWidget(self.changes)
         save_row = QHBoxLayout()
         self.level = QComboBox()
         self.level.currentIndexChanged.connect(self._explain)
         save_row.addWidget(QLabel("Save to:"))
         save_row.addWidget(self.level, 1)
-        save = QPushButton("Save")
-        save.clicked.connect(self.save)
-        reset = QPushButton("Undo changes")
-        reset.setToolTip("Back to the saved settings of this image")
-        reset.clicked.connect(lambda: self.load(self.sha, force=True))
-        save_row.addWidget(save)
-        save_row.addWidget(reset)
+        self.save_btn = QPushButton("Save")
+        self.save_btn.clicked.connect(self.save)
+        self.undo_btn = QPushButton("Undo changes")
+        self.undo_btn.setToolTip("Back to the saved settings of this image")
+        self.undo_btn.clicked.connect(self.discard)
+        save_row.addWidget(self.save_btn)
+        save_row.addWidget(self.undo_btn)
         lay.addLayout(save_row)
         self.explain = QLabel("")
         self.explain.setWordWrap(True)
@@ -293,13 +310,13 @@ class GuidedPage(QWidget):
         cfg = self.resolved.cfg
         path = ws.image_path(sha)
         inp = cfg.input
-        source = (sha, inp.dapi_channel, inp.vrc_channel, inp.neuron_channel, str(inp.exclude_regions))
+        source = (sha, str(inp.exclude_regions))
         if self.session is None or self._source != source:  # keep the segmentation after a save
-            img = load_channels(path, inp.exclude_regions)
-            n = inp.neuron_channel
-            self.session = PreviewSession(img[inp.dapi_channel], img[inp.vrc_channel],
-                                          img[n] if n is not None else None)  # fmt: skip
+            self.session = PreviewSession.of(load_channels(path, inp.exclude_regions))
             self._source = source
+        last = len(self.session.img) - 1
+        for key in ("input.dapi_channel", "input.vrc_channel", "input.neuron_channel"):
+            self.rows[key].edit.setMaximum(last)  # (the image's own channels: 0 to last)
         d = cfg.model_dump(mode="json")
         for key, row in self.rows.items():
             row.set(get_path(d, key), self.resolved.sources.get(key, "workspace"))
@@ -318,6 +335,7 @@ class GuidedPage(QWidget):
             f"<b>{path.name}</b>" + (f"  batch: {batch}" if batch else "  (no batch: select images, then Set batch)")
             + (f"<br>own settings: {self.resolved.reason}" if self.resolved.reason else "")
         )  # fmt: skip
+        self.show_changes()
         self.schedule()
 
     def _explain(self, *_) -> None:
@@ -342,17 +360,54 @@ class GuidedPage(QWidget):
         saved = self.resolved.cfg.model_dump(mode="json")
         return [k for k, row in self.rows.items() if row.get() != get_path(saved, k)]
 
+    def show_changes(self, *_) -> None:
+        """Mark the changed settings, and say that only saving changes runs and image states."""
+        changes = set(self.unsaved())
+        for key, row in self.rows.items():
+            changed = key in changes
+            self.labels[key].setStyleSheet("color: #e8a33d; font-weight: bold" if changed else "")
+            source = getattr(row, "source_full", "workspace")
+            row.source.setText("changed" if changed else SHORT_SOURCE.get(source.split(":")[0], source))
+            row.source.setStyleSheet("color: #e8a33d" if changed else "color: gray")
+            row.source.setToolTip(f"not saved; the saved value comes from {source}" if changed
+                                  else f"value comes from: {source}")  # fmt: skip
+        n = len(changes)
+        if self.resolved is None:
+            self.changes.setText("")
+        elif n:
+            names = ", ".join(self.labels[k].text() for k in self.rows if k in changes)
+            self.changes.setText(
+                f"<span style='color:#e8a33d'><b>{n} unsaved change(s)</b>: {names}.</span> The preview "
+                "shows them; runs, counts and the images' states use only saved settings until you Save."
+            )
+        else:
+            self.changes.setText("<span style='color:gray'>No unsaved changes: these are the saved settings. "
+                                 "Images change state (out of date) only when settings are saved.</span>")  # fmt: skip
+        self.save_btn.setText(f"Save {n} change(s)" if n else "Save")
+        self.save_btn.setEnabled(bool(n))
+        self.undo_btn.setEnabled(bool(n))
+
+    def discard(self) -> None:
+        """Back to the saved settings: the rows and the preview."""
+        if self.sha is not None:
+            self.load(self.sha, force=True)
+
     def confirm_leave(self, parent=None) -> bool:
-        """True if there is nothing unsaved, or the person agrees to drop it."""
+        """True if there is nothing unsaved, or the person saves or discards it (Cancel: stay)."""
         changes = self.unsaved()
         if not changes:
             return True
-        answer = QMessageBox.question(
-            parent or self, "recap: unsaved settings",
-            f"Guided mode has {len(changes)} unsaved change(s) for this image "
-            f"({', '.join(k.split('.', 1)[1] for k in changes)}). Discard them?",
+        answer = C.ask_unsaved(
+            parent or self,
+            f"The Settings tab has {len(changes)} unsaved change(s) for this image "
+            f"({', '.join(k.split('.', 1)[1] for k in changes)}).",
         )  # fmt: skip
-        return answer == QMessageBox.StandardButton.Yes
+        if answer == "save":
+            return self.save()
+        if answer == "discard":
+            self.discard()
+            return True
+        return False
 
     # ---- preview ----------------------------------------------------------------------------------
     def schedule(self) -> None:
@@ -371,10 +426,11 @@ class GuidedPage(QWidget):
             return
         try:
             cfg = self.current()
-        except ValueError as e:
+            recovered = self.session.recovered(cfg)
+        except (ValueError, RecapError) as e:
             self.readout.setText(f"Invalid combination: {e}")
             return
-        self._show_image("recovered (DAPI + ICP8)", self.session.recovered(cfg))  # instant
+        self._show_image("recovered (DAPI + ICP8)", recovered)  # instant
         slow = self.session.needs_segmentation(cfg)
         self.busy = True
         self.readout.setText("Segmenting..." if slow else "Updating...")
@@ -416,9 +472,10 @@ class GuidedPage(QWidget):
             self.viewer.add_image(data, name=name, colormap="gray", visible=False)
 
     # ---- saving -------------------------------------------------------------------------------------
-    def save(self) -> None:
+    def save(self) -> bool:
+        """Save the changed settings at the chosen level; False if nothing was saved."""
         if self.session is None:
-            return
+            return False
         ws, level = C.STATE.workspace, self.level.currentData()
         reason = None
         if level == "image":
@@ -427,16 +484,26 @@ class GuidedPage(QWidget):
                 text=self.resolved.reason or "",
             )  # fmt: skip
             if not ok or not reason.strip():
-                return self.readout.setText("Not saved: an image's own settings need a reason.")
+                self.readout.setText("Not saved: an image's own settings need a reason.")
+                return False
+        stale_before = _out_of_date(ws)
         try:
             held, shadowed = ws.save_effective(level, self.sha, self.current(), GUIDED_KEYS, reason)
         except (RecapError, ValueError) as e:
-            return self.readout.setText(f"Not saved: {e}")
-        msg = f"Saved to {self.level.currentText()}: {len(held)} value(s)."
+            self.readout.setText(f"Not saved: {e}")
+            return False
+        msg = f"Saved to {self.level.currentText()}: {len(held)} value(s)." + _newly_stale(ws, stale_before)
         if shadowed:
             msg += f" This image's own or batch settings still set {', '.join(shadowed)}."
+        before = self.resolved.cfg.input
         self.load(self.sha, force=True)
         self.saved.emit(self.sha, msg)
+        after = self.resolved.cfg.input
+        if (before.dapi_channel, before.vrc_channel, before.neuron_channel) != (
+            after.dapi_channel, after.vrc_channel, after.neuron_channel
+        ):  # fmt: skip
+            self.channels_changed.emit(self.sha)
+        return True
 
     def clear_image(self) -> None:
         ws = C.STATE.workspace
@@ -444,6 +511,20 @@ class GuidedPage(QWidget):
             return
         if QMessageBox.question(self, "recap", "Remove this image's own settings?") != QMessageBox.StandardButton.Yes:
             return
+        stale_before = _out_of_date(ws)
         ws.set_level_settings("image", self.sha, {})
         self.load(self.sha, force=True)
-        self.saved.emit(self.sha, "This image's own settings were removed.")
+        self.saved.emit(self.sha, "This image's own settings were removed." + _newly_stale(ws, stale_before))
+
+
+def _out_of_date(ws) -> set[str]:
+    return {r["sha256"] for r in ws.status() if r["state"] == "out of date"}
+
+
+def _newly_stale(ws, before: set[str]) -> str:
+    """' 3 image(s) are now out of date: ...' (or '' if saving changed no image's state)."""
+    new = _out_of_date(ws) - before
+    if not new:
+        return ""
+    return (f" {len(new)} image(s) are now out of date (their counts were made with the old settings): "
+            "Run out-of-date to count them again.")  # fmt: skip

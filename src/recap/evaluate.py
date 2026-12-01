@@ -91,3 +91,23 @@ def score_config(
         res = finish_stage(cfg, s1, dapi, vrc, neuron)
         score.add(res.labels, truth, iou)
     return score.as_dict()
+
+
+def mask_references(ws, cfg: PipelineConfig | None = None) -> list[Reference]:
+    """The workspace's images that have a corrected (hand-edited) mask: what training learns from
+    and model versions are compared on."""
+    from recap.errors import RecapError
+    from recap.io import file_sha256
+
+    masks = ws.reference_masks()
+    refs = []
+    for p in ws.images(cfg):
+        sha = file_sha256(p)
+        if sha in masks:
+            refs.append(Reference(p, sha, masks[sha]))
+    if not refs:
+        raise RecapError(
+            "No image in this workspace has a corrected mask yet. Correct one in the app (Fix outlines, "
+            "then Save corrected mask); training and comparing models use those masks."
+        )
+    return refs

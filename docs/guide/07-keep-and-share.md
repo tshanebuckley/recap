@@ -88,7 +88,7 @@ out-of-date** once.
 
 *As a lab member, when I make a mistake recap tells me plainly what to do.*
 
-Try a wrong image path, Fiji not set, tuning with no corrected masks, a wrong channel number.
+Try a wrong image path, Fiji not set, tuning with no manual counts, a wrong channel number.
 
 **Done when:** each gives a short message saying what to do, not an error dump. If one does
 not, it is a defect (see [Testing and handoff](08-testing-and-handoff.md)).

@@ -1,10 +1,11 @@
-"""Dialogs of the recap panel: an image's summary, batches, Fiji's location, and making a folder
-a workspace."""
+"""Dialogs of the recap panel: an image's summary, batches, Fiji's location, making a folder a
+workspace, an image's channels, and deleting images."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from qtpy.QtCore import Qt
 from qtpy.QtWidgets import (
     QComboBox,
     QDialog,
@@ -42,10 +43,11 @@ class SummaryDialog(QDialog):
             f"<small>{im['path']}<br>SHA-256 {sha[:16]}...</small>",
         ]
         lay.addWidget(QLabel("<br>".join(lines)))
-        lay.addWidget(QLabel("Program results (one row per run)"))
-        t = C.table(["run", "method", "nuclei", "range", "VRC+", "QC"])
-        C.fill(t, [[r["stamp"], r["method"], r["n_nuclei"], f"{r['n_nuclei_low']}-{r['n_nuclei_high']}",
-                   r["n_infected"], r["qc_flags"]] for r in info["results"]])  # fmt: skip
+        lay.addWidget(QLabel("Program results (one row per run; every counting method)"))
+        t = C.table(["run", "counting method", "segmentation", "nuclei", "range", "VRC+", "QC"])
+        C.fill(t, [[r["stamp"], r.get("counting_method") or "", r["method"] or "", r["n_nuclei"],
+                    f"{r['n_nuclei_low']}-{r['n_nuclei_high']}" if r["n_nuclei_low"] is not None else "-",
+                    r["n_infected"], r["qc_flags"]] for r in info["results"]])  # fmt: skip
         lay.addWidget(C.fit_height(t))
         lay.addWidget(QLabel("Manual counts"))
         t = C.table(["counted by", "tool", "when", "nuclei", "VRC+"])
@@ -54,8 +56,11 @@ class SummaryDialog(QDialog):
         lay.addWidget(QLabel(f"Edited masks: {len(info['masks'])}"
                              + (f" (latest: {info['masks'][-1]['n_nuclei']} nuclei by {info['masks'][-1]['edited_by']})"
                                 if info["masks"] else "")))  # fmt: skip
-        table = ws.abs(info["results"][-1]["table_path"]) if info["results"] else None
+        method = ws.active_method()
+        mine = [r for r in info["results"] if r.get("counting_method") == method]
+        table = ws.abs(mine[-1]["table_path"]) if mine else None
         if table is not None and table.is_file():
+            lay.addWidget(QLabel(f"Latest results of {method} (the active method)"))
             lay.addWidget(self._plots(table, info))
         self.resize(720, 600)
 
@@ -70,8 +75,13 @@ class SummaryDialog(QDialog):
         ax1, ax2, ax3 = fig.subplots(1, 3)
         ax1.hist(df["area"], bins=30, color="#2a78d6")
         ax1.set_title("nucleus area (px)", fontsize=9)
-        ax2.hist(df["vrc_area_fraction"], bins=30, color="#1baf7a")
-        ax2.set_title("VRC+ area fraction per nucleus", fontsize=9)
+        if "vrc_area_fraction" in df:
+            ax2.hist(df["vrc_area_fraction"], bins=30, color="#1baf7a")
+            ax2.set_title("VRC+ area fraction per nucleus", fontsize=9)
+        else:  # (a module's method that does not measure it)
+            pos = int(df["infected"].astype(bool).sum())
+            ax2.bar(["VRC-", "VRC+"], [len(df) - pos, pos], color=["#2a78d6", "#eb6834"])
+            ax2.set_title("nuclei by VRC call", fontsize=9)
         labels, values = ["program"], [len(df)]
         for c in info["counts"][-3:]:
             labels.append(c.counted_by or c.tool or "manual")
@@ -339,3 +349,194 @@ def add_images(parent, ws: Workspace, folder: bool = False):
     except RecapError as e:
         QMessageBox.warning(parent, "recap", str(e))
         return None
+
+
+def thumbnail(a, size: int = 150):
+    """A channel as a small grey picture (1st-99.8th percentile stretched), for choosing channels."""
+    import numpy as np
+    from qtpy.QtGui import QImage, QPixmap
+
+    step = max(1, max(a.shape) // size)
+    a = np.asarray(a[::step, ::step], dtype=np.float32)
+    lo, hi = np.percentile(a, (1, 99.8))
+    g = np.ascontiguousarray((np.clip((a - lo) / max(hi - lo, 1e-6), 0, 1) * 255).astype(np.uint8))
+    q = QImage(g.data, g.shape[1], g.shape[0], g.shape[1], QImage.Format.Format_Grayscale8)
+    return QPixmap.fromImage(q.copy())
+
+
+class ChannelsDialog(QDialog):
+    """Which channel holds DAPI, ICP8 and the marker: for the selected images, their batches or the
+    workspace. Shows every channel of the first image, so the stains can be told apart by eye.
+    Same as: recap settings set input.dapi_channel=N input.vrc_channel=M --image IMAGE --reason ..."""
+
+    LEVELS = (("image", "These images only"), ("batch", "Their staining batch(es)"), ("workspace", "Every image"))
+
+    def __init__(self, ws: Workspace, shas: list[str], parent=None):
+        from qtpy.QtWidgets import QGridLayout, QRadioButton
+
+        from recap.io import load_channels
+
+        super().__init__(parent)
+        self.ws, self.shas = ws, shas
+        names = [ws.image(s)["image"]["name"] for s in shas]
+        self.setWindowTitle("recap: channels")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"<b>{names[0]}</b>" + (f" and {len(names) - 1} more" if len(names) > 1 else "")
+                             + ": which channel is which stain?"))  # fmt: skip
+        img = load_channels(ws.image_path(shas[0]))
+        self.thumbs = QWidget()
+        grid = QGridLayout(self.thumbs)
+        for i, ch in enumerate(img):
+            pic = QLabel()
+            pic.setPixmap(thumbnail(ch))
+            grid.addWidget(pic, 0, i)
+            grid.addWidget(QLabel(f"channel {i}"), 1, i, alignment=Qt.AlignmentFlag.AlignHCenter)
+        lay.addWidget(self.thumbs)
+        cfg = ws.resolve(shas[0]).cfg.input
+        form = QFormLayout()
+        self.boxes = {}
+        for key, label, now, none in (("dapi", "DAPI (all nuclei)", cfg.dapi_channel, False),
+                                      ("vrc", "ICP8 (infection)", cfg.vrc_channel, False),
+                                      ("marker", "Marker (optional)", cfg.neuron_channel, True)):  # fmt: skip
+            box = QComboBox()
+            if none:
+                box.addItem("none", None)
+            for i in range(len(img)):
+                box.addItem(f"channel {i}", i)
+            box.setCurrentIndex(max(box.findData(now), 0) if now is not None else 0)
+            box.currentIndexChanged.connect(self._check)
+            form.addRow(label, box)
+            self.boxes[key] = box
+        lay.addLayout(form)
+        self.level_buttons = {}
+        batches = ws.image_batches()
+        for level, label in self.LEVELS:
+            b = QRadioButton(label)
+            if level == "batch" and not all(batches.get(s) for s in shas):
+                b.setEnabled(False)
+                b.setToolTip("Not every selected image is in a batch (Set batch...)")
+            self.level_buttons[level] = b
+            lay.addWidget(b)
+        self.level_buttons["image"].setChecked(True)
+        self.reason = QLineEdit()
+        self.reason.setPlaceholderText("why (needed for these images only), e.g. exported with channels swapped")
+        lay.addWidget(self.reason)
+        self.note = QLabel("")
+        self.note.setStyleSheet("color: #e8a33d")
+        lay.addWidget(self.note)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self._accept)
+        self.buttons.rejected.connect(self.reject)
+        lay.addWidget(self.buttons)
+        self.said: list[str] = []
+        self._check()
+
+    def values(self) -> tuple[int, int, int | None]:
+        return tuple(self.boxes[k].currentData() for k in ("dapi", "vrc", "marker"))
+
+    def level(self) -> str:
+        return next(k for k, b in self.level_buttons.items() if b.isChecked())
+
+    def _check(self, *_) -> bool:
+        d, v, m = self.values()
+        ok = d != v and m not in (d, v)
+        self.note.setText("" if ok else "Each stain needs its own channel.")
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(ok)
+        return ok
+
+    def _accept(self) -> None:
+        level = self.level()
+        if level == "image" and not self.reason.text().strip():
+            self.note.setText("Say why these images differ (kept in recap.yaml for whoever reads it next).")
+            return
+        try:
+            self.said = self.ws.set_channels(
+                self.shas, level, *self.values(), reason=self.reason.text().strip() or None
+            )
+        except (RecapError, ValueError) as e:
+            self.note.setText(str(e))
+            return
+        self.accept()
+
+
+class DeleteDialog(QDialog):
+    """Confirm deleting images: lists what goes with them (manual counts, corrected masks)."""
+
+    def __init__(self, ws: Workspace, shas: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("recap: delete images")
+        lay = QVBoxLayout(self)
+        lines = []
+        for s in shas:
+            info = ws.image(s)
+            extra = [f"{len(info['counts'])} manual count(s)"] if info["counts"] else []
+            extra += [f"{len(info['masks'])} corrected mask(s)"] if info["masks"] else []
+            lines.append(f"<li>{info['image']['name']}" + (f" <b>with {' and '.join(extra)}</b>" if extra else "")
+                         + "</li>")  # fmt: skip
+        lay.addWidget(QLabel(
+            f"Delete {len(shas)} image(s) from the workspace?<ul>{''.join(lines)}</ul>"
+            "The files, outputs, counts and masks are moved to <i>recap-data/deleted/</i> (with a list in "
+            "deleted.json), so they can be recovered by hand. Delete that folder to free the space."
+        ))  # fmt: skip
+        buttons = QDialogButtonBox()
+        buttons.addButton("Delete", QDialogButtonBox.ButtonRole.DestructiveRole).clicked.connect(self.accept)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel).clicked.connect(self.reject)
+        lay.addWidget(buttons)
+
+
+class UninstallDialog(QDialog):
+    """Uninstall recap (same as `recap uninstall`): what goes, what stays, then close the app."""
+
+    def __init__(self, parent=None):
+        from qtpy.QtWidgets import QCheckBox
+
+        from recap import uninstall as u
+
+        super().__init__(parent)
+        self.setWindowTitle("recap: uninstall")
+        lay = QVBoxLayout(self)
+        self.base = u.plan()
+        self.what = QLabel()
+        self.what.setWordWrap(True)
+        self.what.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.what)
+        self.all_versions = QCheckBox("Also delete older installed versions")
+        olds = u.other_versions(self.base.install) if self.base.install else []
+        self.all_versions.setEnabled(bool(olds))
+        self.all_versions.setToolTip("\n".join(map(str, olds)) or "No other versions are installed")
+        self.settings = QCheckBox(
+            "Also delete my recap settings (Fiji location, my name, recent workspaces, logs, "
+            "saved sign-ins, downloaded modules)"
+        )
+        self.model = QCheckBox(
+            "Also delete the pretrained StarDist model and the assistant's AI model (shared with other recap installs)"
+        )
+        for b in (self.all_versions, self.settings, self.model):
+            b.toggled.connect(self._show)
+            lay.addWidget(b)
+        keep = QLabel("<b>Your workspaces are not touched</b>: images, counts, corrected masks, settings and "
+                      "trained models stay in their folders.")  # fmt: skip
+        keep.setWordWrap(True)
+        lay.addWidget(keep)
+        self.buttons = QDialogButtonBox()
+        self.go = self.buttons.addButton("Uninstall and close recap", QDialogButtonBox.ButtonRole.DestructiveRole)
+        self.go.clicked.connect(self.accept)
+        self.buttons.addButton(QDialogButtonBox.StandardButton.Cancel).clicked.connect(self.reject)
+        lay.addWidget(self.buttons)
+        self._show()
+
+    def plan(self):
+        from recap import uninstall as u
+
+        return u.plan(self.all_versions.isChecked(), self.settings.isChecked(), self.model.isChecked())
+
+    def _show(self, *_) -> None:
+        p = self.plan()
+        lines = "".join(f"<li>{line}</li>" for line in p.lines()) or "<li>nothing</li>"
+        note = ("" if p.install else "<p>recap runs from a source folder here (pixi): only its icons are removed; "
+                "delete the folder yourself to remove recap.</p>")  # fmt: skip
+        self.what.setText(f"This removes:<ul>{lines}</ul>{note}"
+                          + ("<p>The program's folder is deleted a moment after recap closes.</p>" if p.install
+                             else ""))  # fmt: skip
+        self.go.setEnabled(bool(p.lines()))
+        self.go.setText("Uninstall and close recap" if p.install else "Remove")

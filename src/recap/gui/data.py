@@ -32,6 +32,8 @@ class ImageView:
     sha256: str | None = None
     edited: bool = False  # labels are a hand-edited mask (else the program's)
     points: list[tuple[float, float, int]] = field(default_factory=list)  # latest manual count (x, y, counter)
+    vrc_pos: list[int] | None = None  # the mask's VRC+ / VRC- nuclei (None: not known, e.g. invalid settings)
+    vrc_neg: list[int] | None = None
 
 
 def project_root() -> Path:
@@ -79,9 +81,12 @@ def view_from_workspace(ws, sha: str, cfg: PipelineConfig | None = None) -> Imag
     edited, program, excluded = ws.latest_masks(sha)
     mask = edited or program
     counts = ws.counts(sha)
+    img = load_channels(path)
+    if cfg is not None and not _channels_fit(cfg, len(img)):
+        cfg = None  # (named channel 0, 1, ...; Images > right-click > Set channels... to fix)
     view = ImageView(
         image=path,
-        channels=named_channels(load_channels(path), cfg),
+        channels=named_channels(img, cfg),
         labels=tifffile.imread(mask) if mask and mask.is_file() else None,
         excluded=tifffile.imread(excluded) if excluded and excluded.is_file() else None,
         labels_path=mask,
@@ -89,6 +94,25 @@ def view_from_workspace(ws, sha: str, cfg: PipelineConfig | None = None) -> Imag
         edited=edited is not None,
         points=list(counts[-1].points) if counts else [],
     )
+    if view.labels is not None and cfg is not None:
+        classify_view(view, img, cfg)
     if view.labels is None:
         view.messages.append(f"no outlines for {path.name} yet: press Run selected (or Run all) to make them")
     return view
+
+
+def _channels_fit(cfg: PipelineConfig, n: int) -> bool:
+    inp = cfg.input
+    return all(c is None or 0 <= c < n for c in (inp.dapi_channel, inp.vrc_channel, inp.neuron_channel))
+
+
+def classify_view(view: ImageView, img: np.ndarray, cfg: PipelineConfig) -> None:
+    """The infection call for the view's mask (edited or recap's), so outlines can show VRC+ / VRC-."""
+    from recap.explore import classify
+
+    try:
+        pos, neg = classify(view.labels, img, cfg)
+    except (ValueError, RecapError):
+        return
+    view.vrc_pos = [int(i) for i in np.unique(pos[pos > 0])]
+    view.vrc_neg = [int(i) for i in np.unique(neg[neg > 0])]

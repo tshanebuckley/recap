@@ -60,3 +60,25 @@ def test_comparison_run_with_another_settings_file(synth_dir, tmp_path_factory):
     res = run_cli("settings", "show", synth_dir / "raw" / "unbatched" / "never_here.tif")
     assert res.exit_code == 1 and "not an image recap has moved" in res.output
     assert run_cli("settings", "show", synth_dir / "data" / "img1.tif").exit_code == 0  # an old path: followed
+
+
+def test_logging_start_up_message_level_and_log_file(tmp_path, monkeypatch, capsys):
+    """The terminal gets structured start-up details; nothing is exported without an OTLP server."""
+    import logging
+
+    from recap import logs
+
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    info = logs.startup_info("run")
+    assert info["telemetry"] == "local only" and info["command"] == "run"
+    assert logs.otlp_endpoint({"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": "http://lab-server:4318/v1/logs"})
+    assert logs._level(None, "gui") == logging.INFO and logs._level(None, "status") == logging.WARNING
+    with pytest.raises(ValueError, match="log level"):
+        logs._level("loud", None)
+    res = run_cli("--log-level", "INFO", "template", tmp_path / "t.yaml")
+    assert res.exit_code == 0 and "recap" in res.output and "starting" in res.output
+    assert "telemetry='local only'" in res.output
+    res = run_cli("--log-level", "WARNING", "template", tmp_path / "t2.yaml")
+    assert "starting" not in res.output
+    with logs.span("nothing to time {x}", x=1):  # no server: a no-op
+        pass

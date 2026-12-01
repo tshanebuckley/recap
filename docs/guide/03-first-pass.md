@@ -39,13 +39,94 @@ are worth a look before trusting an image's count.
 Double-click an image in the **Images** tab (or **Open image**, or ◀ ▶ in the top bar). DAPI
 is blue, ICP8 green, the third channel (the marker) red, each scaled to its own range. The
 **Show** bar under the image turns each stain on or off and sets the brightness; the channel
-number is in each name, so a wrong channel in the settings shows at once. The Images tab shows
-recap's outlines; tick *excluded nuclei* to see what the filters removed.
+number is in each name, so a wrong channel in the settings shows at once (fix it with
+right-click > **Set channels...**, US-33). The Images tab shows recap's outlines, coloured by
+recap's call: **magenta = VRC+**, **cyan = VRC−** (with the image's settings, for the corrected
+mask too); tick *excluded nuclei* to see what the filters removed (grey, filled). The **legend**
+under the Show bar says what each colour means in the current tab.
 
-**Done when:** the stains are readable and there is one set of outlines on the nuclei.
+At the left of the Show bar:
 
-**Basics:** scroll to zoom, drag to pan. Ctrl+1 to Ctrl+4 switch between the Images, Count,
-Fix outlines and Settings tabs.
+| Control | What it does |
+|---|---|
+| **the lock** | stops panning and zooming, in every tab, so the image stays exactly where it is (for drawing outlines); clicks still count and draw. Click it again to unlock. |
+| **outline N px** | the width of every outline (recap's, the preview's, the Raw image and Masks tabs'), 1 to 8 px: thin to see the stains, thick to see the outlines on a zoomed-out image |
+
+**Done when:** the stains are readable and there is one set of outlines on the nuclei, in the
+colours the legend gives.
+
+**Basics:** scroll to zoom, drag to pan. Ctrl+1 to Ctrl+6 switch between the Images, Raw image,
+Masks, Count, Fix outlines and Settings tabs.
+
+## US-35 Look at every channel and try a simple threshold
+
+*As a lab member, I look at every channel of the image file, each as bright as I need, and see
+what a simple threshold (Otsu's method, then watershed) finds in one channel or in a merge of
+channels.*
+
+| In the app | In a terminal |
+|---|---|
+| The **Raw image** tab | |
+| *Find objects in* a channel, or *a merge of channels*; **Find objects** | `recap threshold IMG -c 2` (or `-c 2 -c 1 --weight-channel 1 --weight 1.5` for a merge; `-o objects.tif` saves them) |
+
+![The Raw image tab: the recovery merge thresholded](../images/raw_tab.png)
+
+1. **Open in new window**: this view in a window of its own (for example on a second screen),
+   with its own lock and outline width; it follows the image open in the main window.
+2. **Channels**: every channel of the file, whatever the settings call them (the settings' name
+   is shown beside the number). Each has an on/off box, a colour, and a brightness range: drag
+   the left end up to hide the background, the right end down to brighten. **auto** goes back to
+   the 0.5th to 99.8th percentile.
+3. **Find objects in**: one channel, or a merge of channels.
+4. **The merge** (shown for *a merge of channels*): tick the channels to merge, choose the one the
+   weight applies to and the weight. Each channel is scaled 0 to 1, the weighted one multiplied,
+   and the brightest kept at each pixel. It starts as recap's recovery step: DAPI and ICP8, the
+   weight on ICP8 (`normalization.vrc_weight`). *show the merged channel* adds it as a grey layer.
+5. **The method**: the threshold (*otsu*: the value that best separates dark and bright pixels;
+   *li*, *triangle*), the typical diameter (sets the smallest object kept and how readily
+   touching objects are split), the smoothing, and whether to split touching objects by
+   watershed.
+6. **Find objects** and the result: how many objects, the threshold (0 = darkest, 1 = brightest),
+   the smallest object kept and the watershed's seed height. The objects are yellow outlines.
+
+This is recap's classical method on any channel. Nothing is saved and nothing in the workspace
+changes; use it to see whether a stain is clear enough, which channel holds the nuclei, or how the
+merge changes what is found ([the recovery step](../pipeline.md#1-recovery)).
+
+**Done when:** each channel can be turned on and off and made brighter, and **Find objects**
+outlines objects and gives their number.
+
+**Watch out for:** a threshold count is a rough check, not recap's count: recap's model
+(StarDist) separates touching nuclei far better than a watershed. The Show bar's stain boxes and
+brightness are hidden in this tab and the Masks tab, since each channel has its own controls here.
+
+## US-36 See the mask over the stains, VRC+ and VRC− apart
+
+*As a lab member, I look at the image's mask over the stains, with VRC+ and VRC− nuclei shown
+separately, either as outlines or with only the nuclei visible.*
+
+Open an image and choose the **Masks** tab.
+
+![The Masks tab: only the nuclei and what is inside them](../images/masks_tab.png)
+
+1. **Which mask**: the latest corrected mask and who made it (and how many nuclei were marked
+   VRC+ or VRC− by hand, US-48), or else the latest run of the method chosen in the top bar.
+2. **VRC+ nuclei (magenta)** and **VRC- nuclei (cyan)**: each on or off; the count is below. The
+   call is the one that belongs to the mask: the run's own, or on a corrected mask your marks and
+   recap's call (with the image's settings) for the nuclei you did not mark.
+3. **Outlines over the whole image**, or **Only the nuclei and what is inside them** (everything
+   else black, so only what was counted is visible; back on the whole image, debris or a missed
+   nucleus stands out as stain without an outline).
+4. **The legend**.
+
+The channels have the same controls as in the Raw image tab, and **Open in new window** puts this
+view in its own window.
+
+**Done when:** each class can be shown alone, and the nuclei-only view shows exactly the
+outlined nuclei.
+
+**Watch out for:** the Masks tab shows the saved mask: outline corrections not yet saved (Fix
+outlines) are not in it.
 
 ## US-09 Count nuclei by hand in Fiji
 
@@ -101,8 +182,10 @@ count** brings back your saved points on that image to carry on.
 
 **Done when:** the saved totals match what you clicked, and the table shows the count.
 
-**Watch out for:** opening another image or closing the window with an unsaved count asks
-first.
+**Watch out for:** unsaved points belong to this tab and this image. Leaving a tab, opening another image or workspace, or closing the window with unsaved work
+asks: **Save** (then go on), **Discard** (back to what was saved: nothing of the unsaved work is
+left behind, also when you come back) or **Cancel** (stay). A count is
+saved only with **Save count** (or Save in that question).
 
 ## US-11 Correct recap's outlines
 
@@ -116,26 +199,49 @@ Open an image and choose the **Fix outlines** tab. Pick a tool, then:
 | an extra object (debris, a fragment that is not a nucleus) | **Delete** | click it |
 | two nuclei joined into one | **Split** | drag a line across the join, from outside to outside |
 | one nucleus in two pieces | **Merge** | click one piece, then the other |
+| recap's VRC+ / VRC- call is wrong for a nucleus | **VRC+ / VRC-** | click: VRC+, Shift+click: VRC-, right-click: back to recap's call (US-48) |
 
 ![The Fix outlines tab](../images/outlines_tab.png)
 
-1. **The tools**: Draw new, Delete, Split, Merge; the chosen one is highlighted.
-2. **What the chosen tool does**, and below it the number of nuclei in the mask.
+1. **The tools**: Draw new, Delete, Split, Merge, VRC+ / VRC-; the chosen one is highlighted.
+2. **What the chosen tool does**, and below it the number of nuclei in the mask (and how many you
+   marked VRC+ and VRC-).
 3. **Undo**, **Save corrected mask**.
 
 **Undo** (or Ctrl+Z) goes back one edit at a time. While Draw new or Split is chosen, dragging
-draws instead of panning; choose Delete or Merge to pan again. **Save corrected mask** keeps it
+draws instead of panning; choose Delete or Merge to pan again. To keep the image from moving at
+all while you draw (a scroll of the mouse wheel zooms), click the **lock** in the Show bar
+(US-08). New outlines and split pieces are yellow until the image is run again; magenta and cyan
+are recap's VRC+ and VRC− call. **Save corrected mask** keeps it
 (as `<image>_corrected_<N>.tif` in the image's folder under `processed/`; earlier versions are
-kept too). Corrected masks are the reference for tuning and training, so
-a few careful ones are worth more than many rough ones.
+kept too). Corrected masks are what training learns from (stage 6; tuning uses manual counts),
+so a few careful ones are worth more than many rough ones. Leaving a tab, opening another image or workspace, or closing the window with unsaved corrections
+asks: **Save** (then go on), **Discard** (back to what was saved: nothing of the unsaved corrections is
+left behind, also when you come back) or **Cancel** (stay).
 
 **Done when:** the table's *corrected* column counts it and the image reopens with your
 corrections.
 
 **Watch out for:** correct the whole image, not just the obvious mistakes: anything left wrong
-teaches tuning and training the wrong thing. Aim for at least 3 corrected images before tuning
-and 5 before training, from different batches. A nucleus whose outline is the wrong shape:
+teaches training the wrong thing. Aim for at least 5 corrected images before training, from
+different batches. A nucleus whose outline is the wrong shape:
 Delete it, then Draw new.
+
+## US-48 Mark nuclei VRC+ or VRC- in a corrected mask
+
+*As a lab member, I say which nuclei of a corrected mask are VRC+ and which are VRC-, where
+recap's call is wrong, and everything that uses the mask follows my marks.*
+
+In **Fix outlines**, choose **VRC+ / VRC-**. Click a nucleus to mark it VRC+, Shift+click to
+mark it VRC-, right-click to clear your mark. Marked nuclei get a dot (orange VRC+, blue VRC-);
+nuclei you did not mark keep recap's call from the ICP8 stain. **Undo** takes back a mark like
+any edit; **Save corrected mask** saves the marks with the outlines.
+
+**Done when:** the **Masks** tab says the mask has nuclei *marked VRC+/VRC- by hand* and its
+VRC+ / VRC- counts include your marks; analyses (US-39) and training (US-18) use them too.
+
+**Watch out for:** marks belong to a nucleus of that mask: deleting or splitting the nucleus
+drops its mark. Corrected masks and their marks are shared by every counting method (US-47).
 
 ## US-12 One image's history
 

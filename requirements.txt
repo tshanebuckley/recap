@@ -15,6 +15,21 @@ sqlmodel==0.0.50
 alembic==1.20.1
 ruamel.yaml==0.18.17
 typer==0.29.2
+structlog==26.1.0
+logfire==5.2.0
+packaging==26.3
+# Modules (version control, GitHub) and the assistant (recap 5.6)
+dulwich==1.2.22
+httpx==0.29.0
+keyring==25.7.0
+msal==1.39.0
+pydantic-ai-slim==2.77.0
+anthropic==2.15.0
+openai==3.61.0
+pydantic-ai-harness==0.77.0
+# The built-in AI model needs llama-server (llama.cpp), which pip cannot install: use pixi or the
+# offline bundle, or install llama.cpp yourself (winget install llama.cpp / brew install llama.cpp)
+# and, if it is not on PATH, set RECAP_LLAMA_SERVER to its llama-server.
 # StarDist segmentation (recommended method)
 stardist==0.9.2
 csbdeep==0.8.2

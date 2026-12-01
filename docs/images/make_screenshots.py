@@ -191,9 +191,13 @@ def capture_all(root: Path, out: Path) -> None:
     from qtpy.QtWidgets import QMessageBox
 
     from recap.gui import common as C
-    from recap.gui.window import open_window, start
+    from recap.gui.window import TABS, camera, open_window, start
 
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Discard)  # no prompts
+    from recap.gui.app import keep_tensorflow_out
+    from recap.stardist_worker import use_worker
+
+    keep_tensorflow_out()  # StarDist in its helper process, as in the app (TensorFlow next to OpenGL can crash)
     app, win = open_window(root)
     win.resize(1500, 930)
     win.move(0, 0)
@@ -210,18 +214,21 @@ def capture_all(root: Path, out: Path) -> None:
     def look(sha, zoom=None, center=None):
         win.images.open_image(sha)
         s.wait(1500)
+        cam = camera(win.viewer)
         if zoom:
-            win.viewer.camera.zoom = zoom
+            cam.zoom = zoom
         if center:
-            win.viewer.camera.center = center
+            cam.center = center
         s.wait(800)
 
     # 1. the window: top bar, tabs, Show bar
-    win.tabs.setCurrentIndex(0)
+    win.tabs.setCurrentIndex(TABS.index("images"))
     look(rows["day79_01.tif"])
     s.shoot("window.png", [
-        s.button("Add images"), (s.button("Tuning and training"), "above"),
+        s.button("Add images"),
+        ((*[s.button(t) for t in ("Tuning and training", "Modules", "Assistant")], win.method_box), "above"),
         (s.button("◀"), win.image_box, s.button("▶")), win.tabs.tabBar(), win.view_bar,
+        ((win.view.lock, win.view.width), "above"), win.legend,
     ])  # fmt: skip
     # 2. the Images tab, wider so every column shows, with an out-of-date image open (the banner shows)
     win.split.setSizes([560, 940])
@@ -233,10 +240,49 @@ def capture_all(root: Path, out: Path) -> None:
         (s.button("Open image", p), s.button("Set batch...", p), s.button("Summary", p)),
         (s.button("More", p), "right"), p.banner,
     ], region=win.split.widget(1), trim=True)  # fmt: skip
+    # the right-click menu of the table, and its Set channels... dialog
+    from qtpy.QtCore import QPoint
+
+    from recap.gui.dialogs import ChannelsDialog
+
+    p.table.selectRow(0)
+    menu = p.table_menu()
+    menu.popup(p.table.viewport().mapToGlobal(QPoint(80, 30)))
+    s.wait(800)
+    s.shoot("table_menu.png", [], region=menu, top=menu)
+    menu.close()
+    d = ChannelsDialog(C.STATE.workspace, [rows["day79_01.tif"]], win)
+    d.move(60, 60)
+    d.show()
+    s.wait(800)
+    s.shoot("channels_dialog.png", [
+        d.thumbs, (tuple(d.boxes.values()), "right"), tuple(d.level_buttons.values()), d.reason,
+    ], top=d)  # fmt: skip
+    d.close()
     win.split.setSizes([1000, 500])
-    # 3. Count: some clicks on recap's nuclei, zoomed in
+    # 3. Raw image: the recovery merge (DAPI and ICP8, the weight on ICP8) thresholded, zoomed in
     look(rows["day79_01.tif"], zoom=2.0, center=(520, 700))
-    win.tabs.setCurrentIndex(1)
+    win.tabs.setCurrentIndex(TABS.index("raw"))
+    s.wait(1500)
+    r = win.raw
+    r.source.setCurrentIndex(r.source.findData("merge"))
+    r.run_threshold()
+    s.shoot("raw_tab.png", [
+        (s.button("Open in new window", r), "above"), r.grid_box, (r.source, "right"), r.merge_box,
+        (r.method, r.diameter, r.sigma, r.split), (s.button("Find objects", r), r.result),
+    ])  # fmt: skip
+    # 4. Masks: only the nuclei and what is inside them
+    win.tabs.setCurrentIndex(TABS.index("masks"))
+    s.wait(1500)
+    m = win.masks
+    m.content_btn.setChecked(True)
+    m._mask_visibility()
+    s.shoot("masks_tab.png", [m.mask_src, (m.pos_box, m.neg_box), (m.outlines_btn, m.content_btn), win.legend])
+    m.outlines_btn.setChecked(True)
+    m._mask_visibility()
+    # 5. Count: some clicks on recap's nuclei, zoomed in
+    look(rows["day79_01.tif"], zoom=2.0, center=(520, 700))
+    win.tabs.setCurrentIndex(TABS.index("count"))
     s.wait(800)
     nuc = pd.read_csv(next((root / "processed").rglob("day79_01_nuclei.csv")))
     for _, r in nuc[(abs(nuc.y - 520) < 140) & (abs(nuc.x - 700) < 230)].head(30).iterrows():
@@ -248,21 +294,26 @@ def capture_all(root: Path, out: Path) -> None:
     ])  # fmt: skip
     c.edit.points, c.saved_points = [], []
     c.redraw()
-    # 4. Fix outlines
-    win.tabs.setCurrentIndex(2)
+    # 6. Fix outlines
+    win.tabs.setCurrentIndex(TABS.index("outlines"))
     s.wait(800)
     o = win.outlines
     s.shoot("outlines_tab.png", [
         tuple(o.buttons.values()), o.how, (s.button("Undo", o), s.button("Save corrected mask", o)),
     ])  # fmt: skip
-    # 5. Settings (Guided), with the preview
-    win.tabs.setCurrentIndex(3)
+    # 7. Settings (Guided), with the preview
+    win.tabs.setCurrentIndex(TABS.index("settings"))
     s.wait(8000)  # the preview's first segmentation
     g = win.guided
+    g.rows["filters.min_focus"].use.setChecked(True)  # an unsaved change, to show how it is marked
+    g.rows["filters.min_focus"].edit.setValue(0.55)
+    s.wait(4000)
     s.shoot("settings_tab.png", [
-        g.scroll, g.readout, (label("Save to:", g), g.level, s.button("Save", g), s.button("Undo changes", g)),
+        g.scroll, g.readout, g.changes,
+        (label("Save to:", g), g.level, g.save_btn, g.undo_btn),
     ])  # fmt: skip
-    # 6. the Tuning and training window: both tabs
+    g.discard()
+    # 8. the Tuning and training window: both tabs
     from qtpy.QtWidgets import QTabWidget
 
     d = win.show_jobs()
@@ -282,8 +333,84 @@ def capture_all(root: Path, out: Path) -> None:
         (s.button("Export selected version...", d), s.button("Import a model...", d)),
     ], top=d)  # fmt: skip
     d.close()
+    modules_and_assistant(win, s, label)
     win.close()
+    use_worker(False)
     app.quit()
+
+
+def scripted_ai():
+    """A stand-in AI for the picture: it asks recap for the images, then answers from what recap
+    returned (the workspace's real counts), so the conversation shown is what recap would do."""
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+    from pydantic_ai.models.function import FunctionModel
+
+    def fn(messages, info):
+        done = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        if not done:
+            return ModelResponse(parts=[ToolCallPart("list_images", {})])
+        rows = [r for r in done[-1].content if r.get("n_nuclei")]
+        best = max(rows, key=lambda r: r["n_infected"] / r["n_nuclei"])
+        lines = [f"- {r['name']}: {r['n_infected']} of {r['n_nuclei']} nuclei VRC+ "
+                 f"({100 * r['n_infected'] / r['n_nuclei']:.0f}%)" for r in rows]  # fmt: skip
+        stale = [r["name"] for r in done[-1].content if r["state"] == "out of date"]
+        text = f"{best['name']} has the highest share of VRC+ nuclei.\n\n" + "\n".join(lines)
+        if stale:
+            text += f"\n\n{', '.join(stale)}: out of date (settings changed since the run); run before comparing."
+        return ModelResponse(parts=[TextPart(text)])
+
+    return FunctionModel(fn)
+
+
+def modules_and_assistant(win, s, label) -> None:
+    """9. The Modules window (an analysis run, a draft) and the Assistant window (a chat)."""
+    from qtpy.QtWidgets import QGroupBox
+
+    from recap.ai import config, drafts, providers
+    from recap.gui import common as C
+
+    ws = C.STATE.workspace
+    drafts.create(ws.root, "icp8-vrc-intensity", "Mean ICP8 of VRC+ nuclei", "Mean ICP8 intensity of each VRC+ nucleus")
+    m = win.show_modules()
+    m.resize(1000, 820)
+    m.move(40, 40)
+    m.module_box.setCurrentIndex(m.module_box.findText("hsv1-nuclei"))
+    m.analysis_box.setCurrentText("infection_summary")
+    m.on_box.setCurrentIndex(2)  # every image with results
+    m.run_analysis()
+    m.refresh()
+    s.wait(1200)
+    analysis = next(b for b in m.findChildren(QGroupBox) if b.title() == "Run an analysis")
+    draft_box = next(b for b in m.findChildren(QGroupBox) if b.title().startswith("Drafts"))
+    s.shoot("modules_window.png", [
+        m.table,
+        tuple(s.button(t, m) for t in ("Add", "Remove", "Use for counting", "Update", "Lock", "Export...")),
+        tuple(s.button(t, m) for t in ("New module...", "Test", "Release...", "Publish to GitHub...")),
+        analysis, draft_box,
+    ], top=m)  # fmt: skip
+    m.close()
+    settings = config.load()
+    settings.provider, settings.policy = "local", "numbers"  # the built-in model, as on a fresh install
+    config.save(settings)
+    stand_in = Path(os.environ["RECAP_AI_MODELS"]) / "stand-in.gguf"  # (the picture needs no 3 GB model)
+    stand_in.parent.mkdir(parents=True, exist_ok=True)
+    stand_in.write_bytes(b"GGUF")
+    os.environ["RECAP_AI_MODEL"] = str(stand_in)
+    providers.build_model = lambda _settings: scripted_ai()
+    a = win.show_assistant()
+    a.threaded = False
+    a.resize(900, 760)
+    a.move(40, 40)
+    a.show_status()
+    a.input.setPlainText("Which image has the most VRC+ nuclei, relative to its count?")
+    a.send()
+    a.input.setPlainText("Can you measure the mean ICP8 intensity of each VRC+ nucleus?")
+    s.wait(1200)
+    s.shoot("assistant_window.png", [
+        (a.provider, s.button("Settings...", a), s.button("Set up the model...", a), s.button("What it may see...", a)),
+        a.status, a.transcript, a.activity, (a.input, s.button("Send", a)),
+    ], top=a)  # fmt: skip
+    a.close()
 
 
 def main() -> None:
@@ -292,6 +419,10 @@ def main() -> None:
     image = Path(sys.argv[1]).resolve()
     tmp = Path(tempfile.mkdtemp(prefix="recap-docs-"))
     os.environ["RECAP_CONFIG_DIR"] = str(tmp / "user-settings")  # leave your own recap settings alone
+    os.environ["RECAP_SECRETS_FILE"] = str(tmp / "user-settings" / "secrets.json")  # (no password store)
+    os.environ["RECAP_MODULE_CACHE"] = str(tmp / "module-cache")
+    os.environ["RECAP_AI_MODELS"] = str(tmp / "ai-models")
+    os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
     os.environ["USER"] = os.environ["LOGNAME"] = os.environ["USERNAME"] = "ana"  # the name shown in the app
     root = tmp / "my-experiment"
     try:

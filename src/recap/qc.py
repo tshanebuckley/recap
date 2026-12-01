@@ -43,6 +43,12 @@ def all_nuclei(table: pd.DataFrame, excluded: pd.DataFrame | None) -> pd.DataFra
 
 
 def count_range(full: pd.DataFrame, cfg: PipelineConfig) -> dict[str, int]:
+    """How much the counts move when the filters and the infection call move a little (recap's
+    own pipeline). A table without those features (another module's pipeline): the counts as they are."""
+    needed = {"vrc_area_fraction", "focus_score", "circularity"}
+    if len(full) and not needed <= set(full.columns):
+        n, inf = len(full), int(full["infected"].sum()) if "infected" in full else 0
+        return dict(n_nuclei_low=n, n_nuclei_high=n, n_infected_low=inf, n_infected_high=inf)
     f, m, q = cfg.filters, cfg.measurement, cfg.qc
     variants = [(f, m.infected_fraction)]
     if f.min_focus is not None:

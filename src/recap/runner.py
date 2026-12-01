@@ -28,6 +28,7 @@ from pydantic import ValidationError
 from recap import __version__
 from recap.config import PipelineConfig, deprecation_notes, load_config
 from recap.errors import Cancelled, ConfigError
+from recap.logs import span
 from recap.pipeline import ProgressFn, Result, run_batch
 from recap.runlog import close_logging, diff, dump_yaml, package_versions, setup_logging
 from recap.spotcheck import CountFn, DecideFn, run_spot_check
@@ -112,6 +113,8 @@ def run_workspace(
     counter: CountFn | None = None,
     spot_check: bool = True,
     settings_file: Path | None = None,
+    method: str | None = None,
+    jobs: int = 1,
 ) -> RunResult:
     """Run a workspace (all its images, or `images`) with each image's own settings (recap.yaml →
     batch → image); the results are recorded in the workspace. The spot check (validation.enabled)
@@ -120,7 +123,11 @@ def run_workspace(
     settings_file: a comparison run (e.g. another segmentation method). That file's settings take
     the place of recap.yaml's own sections (the batch and image settings still apply), the outputs
     go to its output.directory (relative to the workspace), there is no spot check, and the run is
-    not recorded as the images' results: compare it with `recap report RUN_A RUN_B -m recap.db`."""
+    not recorded as the images' results: compare it with `recap report RUN_A RUN_B -m recap.db`.
+
+    method: the counting method (default: the workspace's active one); its results are kept apart
+    from other methods' (its outputs in each image's methods/<method>/, recap's own in the image's
+    folder). jobs > 1: count that many images at once, in worker processes."""
     from recap.modelpath import use_model_root
 
     use_model_root(ws.root)  # trained models named in its settings: this workspace's (recap-data/models/...)
@@ -153,6 +160,7 @@ def run_workspace(
     from recap.layout import COMPARISONS, RUNS
 
     image_dir = None
+    chosen: dict = {"method": None}  # (the counting method, known once the modules are loaded)
     rotated = None  # an Organizer: the images' earlier outputs moved during this run (recorded at the end)
     if settings_file:  # a comparison run: one flat folder of its own, under processed/comparisons/
         out_dir = ws.output_dir() / COMPARISONS / Path(cfg.output.directory).name
@@ -170,14 +178,31 @@ def run_workspace(
                 from recap.io import file_sha256
 
                 sha_p = file_sha256(p)
-                ws.keep_previous_outputs(sha_p, rotated)  # current -> previous/, previous -> previous_runs/<date>.zip
-                folders[p] = ws.image_folder(sha_p)
+                # current -> previous/, previous -> previous_runs/<date>.zip (of this method's outputs)
+                ws.keep_previous_outputs(sha_p, rotated, chosen["method"])
+                folders[p] = ws.method_folder(sha_p, chosen["method"])
             return folders[p]
 
     log_file = setup_logging(out_dir, stamp)
+    from recap.modules.manager import ModuleManager
+    from recap.pipeline import use_pipeline
+
     try:
-        result = _run(config_path, raw, cfg, sha, paths, stamp, out_dir, log_file, decide, progress, cancel,
-                      counter, ws, comparison=settings_file is not None, image_dir=image_dir)  # fmt: skip
+        mm = ModuleManager(ws.root)
+        m = mm.method(method)  # (checked against recap-modules.lock)
+        chosen["method"] = m.id
+        if m.module is not None:
+            log.info("Counting with %s (module %s %s, %s)", m.id, m.module.name, m.module.manifest.version,
+                     m.module.hash[:19])  # fmt: skip
+        mm.copy_lock_to(out_dir)  # which modules this run used
+        counts_of = _manual_counts(ws)
+        with (
+            span("run {stamp}", stamp=stamp, images=len(paths)),
+            use_pipeline(m.counter(ws.root), mm.fingerprint(m.id), m.id),
+        ):
+            result = _run(config_path, raw, cfg, sha, paths, stamp, out_dir, log_file, decide, progress, cancel,
+                          counter, ws, comparison=settings_file is not None, image_dir=image_dir, jobs=jobs,
+                          manual_counts=counts_of)  # fmt: skip
     finally:
         close_logging()
         if rotated is not None:  # (also after a cancel or an error: the records follow the files moved)
@@ -195,8 +220,16 @@ def run_workspace(
     return result
 
 
+def _manual_counts(ws):
+    """manual_counts(path): how many manual counts an image has (for the image summary)."""
+    n: dict[str, int] = {}
+    for c in ws.counts():
+        n[c.sha256] = n.get(c.sha256, 0) + 1
+    return lambda p: n.get(ws.sha_of(p), 0)
+
+
 def _run(config_path, raw, cfg, sha, paths, stamp, out_dir, log_file, decide, progress, cancel, counter,
-         ws, comparison: bool = False, image_dir=None) -> RunResult:  # fmt: skip
+         ws, comparison: bool = False, image_dir=None, jobs: int = 1, manual_counts=None) -> RunResult:  # fmt: skip
     log.info("recap %s | config %s | %d image(s)", __version__, config_path, len(paths))
     for note in deprecation_notes(cfg):
         log.warning(note)
@@ -244,7 +277,20 @@ def _run(config_path, raw, cfg, sha, paths, stamp, out_dir, log_file, decide, pr
             log.info("Counts and configuration saved; batch not run.")
 
     images_log = (
-        run_batch(final, paths, out_dir, stamp, cache, progress, cancel, settings_for, image_dir)
+        run_batch(
+            final,
+            paths,
+            out_dir,
+            stamp,
+            cache,
+            progress,
+            cancel,
+            settings_for,
+            image_dir,
+            jobs=jobs,
+            manual_counts=manual_counts,
+            model_root=ws.root if ws is not None else None,
+        )
         if status == "completed"
         else []
     )
@@ -274,6 +320,8 @@ def _run(config_path, raw, cfg, sha, paths, stamp, out_dir, log_file, decide, pr
                 "version": __version__,
                 "command": " ".join(sys.argv),
                 "comparison": comparison,  # run with another settings file: not the images' results
+                "method_module": _counting_method(),  # the counting method (a module's pipeline)
+                "jobs": jobs,
                 "python": sys.version.split()[0],
                 "platform": platform.platform(),
                 "packages": package_versions(PACKAGES),
@@ -293,6 +341,12 @@ def _run(config_path, raw, cfg, sha, paths, stamp, out_dir, log_file, decide, pr
     )
     log.info("Done (%s). Run log and final_config written to %s", status, out_dir)
     return RunResult(status, out_dir, files, images_log, final)
+
+
+def _counting_method() -> str:
+    from recap.pipeline import _PIPELINE
+
+    return _PIPELINE["method"]
 
 
 def workspace_settings(cfg: PipelineConfig, ws):

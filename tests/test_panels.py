@@ -215,17 +215,23 @@ def test_tuning_and_training_panels(app, ws):
     import tifffile
 
     w.save_mask(sha, tifffile.imread(w.latest_masks(sha)[1]))
+    from recap.counts import ManualCount
+
+    w.add_count(ManualCount(image=str(w.image_path(sha)), image_name="img1.tif", sha256=sha, nuclei=5, infected=1,
+                            counted_at="2026-11-30T10:00:00", counted_by="ana"))  # fmt: skip
     common.STATE.workspace = w
     t = panels.TuningPanel(Viewer())
-    assert "1 image(s) with a corrected mask" in t.where.text()
+    assert "1 image(s) counted by hand" in t.where.text()  # tuning: manual counts
     t.trials.setValue(3)
     t.run()
     assert t.results.rowCount() >= 1 and t.apply_btn.isEnabled()
+    assert "On 1 counted image(s). Your settings: nuclei off by 20.0%" in t.log.toPlainText()
     t.apply()
     assert "Applied to the workspace" in t.log.toPlainText()
     w.register_model("stardist", 1, w.model_dir("stardist", 1), parent="2D_versatile_fluo",
                      metrics={"new": {"f1": 0.9}}, train_images=[sha], note="first")  # fmt: skip
     tr = panels.TrainingPanel(Viewer())
+    assert "1 image(s) with a corrected mask" in tr.where.text()  # training: corrected masks
     assert tr.versions.rowCount() == 1 and tr.versions.item(0, 0).text() == "v1"
     tr.versions.selectRow(0)
     tr.use_selected()

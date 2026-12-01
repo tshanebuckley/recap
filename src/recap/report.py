@@ -63,9 +63,39 @@ class ReportResult:
     summary: pd.DataFrame | None = None
 
 
+def run_method(folder: Path) -> str:
+    """The counting method of a run folder (from its image summary; before 5.6: recap's own)."""
+    try:
+        summary = pd.read_csv(latest(folder, "image_summary_*.csv"), nrows=1)
+    except (RecapError, OSError, ValueError):
+        return "hsv1-nuclei"
+    if "counting_method" in summary and len(summary) and isinstance(summary.counting_method.iloc[0], str):
+        return summary.counting_method.iloc[0]
+    return "hsv1-nuclei"
+
+
+def split_by_method(runs: list[tuple[str, Path | list[Path]]]) -> list[tuple[str, Path | list[Path]]]:
+    """A workspace's run folders hold runs of every counting method: one entry per method (named
+    "<name>: <method>" when there are several), so no image's latest result mixes methods."""
+    out = []
+    for name, folder in runs:
+        if isinstance(folder, Path):
+            out.append((name, folder))
+            continue
+        by: dict[str, list[Path]] = {}
+        for f in sorted(folder):
+            by.setdefault(run_method(f), []).append(f)
+        if len(by) <= 1:
+            out.append((name, folder))
+        else:
+            out += [(f"{name}: {m}", fs) for m, fs in by.items()]
+    return out
+
+
 def load_run(folder: Path | list[Path], name: str) -> RunData:
-    """One method of a report: a run folder (its latest run), or several run folders (a workspace's
-    processed/runs/*) whose latest result per image is used."""
+    """One method of a report: a run folder (its latest run), or several run folders of one
+    counting method (a workspace's processed/runs/*, split_by_method) whose latest result per
+    image is used."""
     folders = [folder] if isinstance(folder, Path) else sorted(folder)
     summaries, images, stems, files = [], {}, {}, {}
     for f in folders:  # oldest first: later runs replace earlier results of the same image
@@ -344,6 +374,7 @@ def build_report(
     if len({n for n, _ in runs}) != len(runs):
         raise RecapError("method names must be unique (use --name)")
     out.mkdir(parents=True, exist_ok=True)
+    runs = split_by_method(runs)
     data = [load_run(folder, name) for name, folder in runs]
     manual = [mc for f in manual_files for mc in read_manual_counts(f)]
     res = ReportResult(out)

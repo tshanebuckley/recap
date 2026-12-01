@@ -24,6 +24,14 @@ See `docs/architecture.md`. In short: commands in `cli.py` only parse arguments 
 all work happens in library modules, which log and raise `RecapError`s instead of printing or
 exiting.
 
+**Logging.** Modules log with `logging.getLogger(__name__)` (or `recap.logs.get_logger()` for
+key-value messages); `recap.logs` renders them with structlog in the terminal and
+`logs/recap.log`. Time a step for the OpenTelemetry export with `with span("step {name}",
+name=...)`. While developing, `recap --log-level DEBUG ...` shows everything, and a local
+collector (for example `docker run -p 4318:4318 jaegertracing/jaeger` with
+`OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`) shows runs as timelines. Never set it on a lab
+computer to a server outside the lab.
+
 ## Common changes
 
 **A new setting**
@@ -46,6 +54,22 @@ exiting.
    function (never its own copy of the logic), and add a row to the table in `docs/gui.md`.
 4. Test the library function and the command (`tests/helpers.py: run_cli`, `make_ws` for a
    workspace) and the button (`tests/test_panels.py`).
+
+**A new analysis or counting method**
+Usually a module, not a change to recap: `recap modules new NAME` in a test workspace, then
+[`docs/modules.md`](docs/modules.md). A module that every lab member should have can become
+built-in (`src/recap/modules/builtin/<name>/`, listed by `loader.builtin_names`); changes to the
+built-in `hsv1-nuclei` raise its version in `recap-module.yaml` like any module's. Changing
+`recap/modules/api.py` or `recap/modules/testing.py` in a way that could break existing modules
+(removing, renaming, changing what something means) raises `API_VERSION` there: see *Module API
+versions* in docs/modules.md.
+
+**Something the assistant can do**
+Add a tool to `src/recap/ai/tools.py` that calls a library function and returns numbers or
+text; mark it `requires_approval=True` if it changes anything, and gate any image data on
+`deps.policy`. Say when to use it in `src/recap/ai/skills/` (skill descriptions in quotes, at
+most 1024 characters). Test it with a scripted `FunctionModel` (`tests/test_ai.py`), never a
+real AI or real account.
 
 **Changing results** (segmentation, filters, measurements)
 Re-run the example workspace (`recap run examples`, expect 472 / 248) and note the count before
@@ -81,7 +105,19 @@ table, change it, swap it in), which `env.py` turns on.
 Pushing a tag `vX.Y.Z` runs `.github/workflows/bundle.yml`: each system builds its bundle
 (`packaging/build_bundle.py`, with pixi-pack), installs it as a test, and attaches it to the
 GitHub Release. Bundles are not kept as run artifacts unless you start the workflow by hand and
-tick "keep artifacts" (they are larger than the free plan's Actions storage).
+tick "keep artifacts" (they are larger than the free plan's Actions storage). Each bundle's test
+runs `recap ai model check`, so a release fails if llama-server does not run on one of the systems.
+
+The assistant's built-in model (about 3 GB, the same for every system) is over GitHub's 2 GiB
+limit per release file. The workflow's `ai-model` job downloads it (cached by its SHA-256), runs
+it for real with `recap ai model check` (it must start and call one of recap's tools), splits it
+with `pixi run bundle ai-model FILE` into `<file>.part1of2` and `.part2of2`, and attaches them.
+The installers install the parts when they are next to the bundle; `recap ai model install`
+takes the first part and joins them, checking the whole file's SHA-256. For flash drives,
+`pixi run bundle win-64 --with-ai-model [FILE]` puts the whole model in the bundle's
+`ai-models/` instead (that zip is over 2 GiB: not for a release). The model, its URL and SHA-256 are `MODEL` in
+`src/recap/ai/local.py`: to change models, change those (and test that it calls recap's tools
+well), and `llama.cpp` in `pixi.toml` if the new model needs a newer one.
 
 ## The desktop app
 
@@ -94,6 +130,16 @@ folder, opens the app, captures each tab with numbered callouts and draws the re
 After changing a tab's buttons, run it again (on Linux without a screen:
 `xvfb-run -a -s "-screen 0 1700x1100x24" pixi run python docs/images/make_screenshots.py IMAGE`)
 and update the numbered keys in the guide pages that show the pictures.
+
+## Modules and the assistant: data and secrets
+
+- Module repositories may be public: no images, counts or paths to lab data in a module, its
+  tests or its history. Tests use `recap.modules.testing` (made-up images).
+- Keys and tokens go through `recap.secrets` (the system's password store), never into a
+  workspace, the settings file, a log or a test fixture.
+- Tests never reach the network: `tests/conftest.py` gives each test its own module cache and
+  secrets file; GitHub is replaced by local bare repositories and Copilot by
+  `httpx.MockTransport`.
 
 ## Linux, Windows and macOS
 
@@ -109,6 +155,14 @@ CI runs the tests on all three, so code has to be portable:
   `fiji.py`, Windows-only packages as `target.win-64` sections in `pixi.toml`.
 
 ## Versions and releases
+
+**The Windows installer** is `Install recap.exe`, built by `packaging/build_bundle.py` from
+`packaging/installer.cs` with the publisher's name (`PUBLISHER` in `src/recap/desktop.py`) in its
+file properties and in Settings > Apps. It is not code-signed, so Windows shows the publisher as
+unverified. To sign it later, get a code-signing certificate in the same name (for example Azure
+Artifact Signing, or a certificate file) and sign `Install recap.exe` and `install.ps1` with
+`signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 ...`: as a step in
+`build_bundle.py` between building the exe and writing the zip.
 
 Semantic versioning, set in `src/recap/__init__.py` (and `pixi.toml`, `CITATION.cff` and the
 README's title):

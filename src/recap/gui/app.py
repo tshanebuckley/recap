@@ -30,12 +30,14 @@ NO_OPENGL = (
 def add_layers(viewer, view: ImageView) -> None:
     """Channels as additive colour layers; the excluded nuclei (hidden); the latest manual count
     (hidden); and the mask (editable, selected so napari's paint / erase / fill tools work at once)."""
+    from recap.gui.channelview import EXCLUDED, colour_by_class, one_colour
+
     for name, (data, colormap) in view.channels.items():
         lo, hi = (float(v) for v in np.percentile(data, (0.5, 99.8)))  # like recap's normalization
         limits = (lo, hi) if hi > lo else (float(data.min()), float(data.max()) or 1.0)
         viewer.add_image(data, name=name, colormap=colormap, blending="additive", contrast_limits=limits)
     if view.excluded is not None:
-        viewer.add_labels(view.excluded, name="excluded nuclei", opacity=0.5, visible=False)
+        one_colour(viewer.add_labels(view.excluded, name="excluded nuclei", opacity=0.5, visible=False), EXCLUDED)
     for c, colour in ((0, "deepskyblue"), (1, "orange")):
         pts = [(y, x) for x, y, k in view.points if k == c]
         if pts:
@@ -45,6 +47,8 @@ def add_layers(viewer, view: ImageView) -> None:
         name = "nuclei (edited)" if view.edited else "nuclei (program)"
         layer = viewer.add_labels(view.labels, name=name, opacity=0.5)
         layer.contour = 2  # outlines, so the nuclei underneath stay visible
+        if view.vrc_pos is not None:
+            colour_by_class(layer, view.vrc_pos, view.vrc_neg)  # VRC+ magenta, VRC- cyan
         viewer.layers.selection.active = layer
 
 
@@ -132,6 +136,9 @@ def finish(code: int = 0) -> None:
     try:
         use_worker(False)
     finally:
+        from recap import logs
+
+        logs.shutdown()  # (the OpenTelemetry export, if any: os._exit skips Python's own exit handlers)
         logging.shutdown()
         sys.stdout.flush()
         sys.stderr.flush()

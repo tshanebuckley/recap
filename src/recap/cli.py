@@ -39,9 +39,18 @@ def _version(value: bool) -> None:
 
 @app.callback()
 def _main(
+    ctx: typer.Context,
     version: Annotated[
         bool, typer.Option("--version", callback=_version, is_eager=True, help="Show the version and exit.")
     ] = False,
+    log_level: Annotated[
+        str | None,
+        typer.Option(
+            "--log-level",
+            envvar="RECAP_LOG_LEVEL",
+            help="Messages in the terminal: DEBUG, INFO, WARNING (default: INFO for gui, run, tune, train).",
+        ),
+    ] = None,
 ) -> None:
     # Windows consoles redirected to a file use a legacy code page; never crash on a "−" or "≥".
     for stream in (sys.stdout, sys.stderr):
@@ -50,6 +59,13 @@ def _main(
                 stream.reconfigure(errors="replace")
             except (AttributeError, ValueError):
                 pass
+    from recap import logs
+
+    try:
+        logs.configure(log_level, command=ctx.invoked_subcommand)
+    except ValueError as e:
+        _fail(f"ERROR: {e}")
+    logs.log_startup(ctx.invoked_subcommand)
 
 
 ConfigArg = Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True, help="YAML configuration file.")]
@@ -260,6 +276,98 @@ def unignore(
 
 
 @app.command()
+def delete(
+    images: Annotated[list[Path], typer.Argument(help="Images of the workspace (any path recap had for them).")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask first.")] = False,
+) -> None:
+    """Take images out of the workspace for good (recoverably): the app's right-click > Delete...
+
+    \b
+    Each image's raw file and its folder under processed/ (outputs, corrected masks, earlier runs)
+    move to recap-data/deleted/<date_time>/, with deleted.json recording its batch, own settings,
+    manual counts, masks and results. The images then leave the database and recap.yaml.
+    To leave an image out but keep everything in place, use `recap ignore` instead.
+    Example:
+      recap delete raw/unbatched/day79_03.tif
+    """
+    ws = _ws(images[0], settings=False)
+    try:
+        shas = [ws.sha_of(p) for p in images]
+    except RecapError as e:
+        _fail(f"ERROR: {e}")
+    rows = {r["sha256"]: r for r in ws.status()}
+    for sha in shas:
+        r = rows.get(sha, {})
+        extra = [f"{r['manual_counts']} manual count(s)" if r.get("manual_counts") else "",
+                 f"{r['edited_masks']} corrected mask(s)" if r.get("edited_masks") else ""]  # fmt: skip
+        typer.echo(f"  {r.get('path', sha[:12])}" + (f"  ({', '.join(e for e in extra if e)})" if any(extra) else ""))
+    if not yes and not typer.confirm(f"Delete these {len(shas)} image(s) from the workspace?"):
+        raise typer.Exit(1)
+    try:
+        dest = ws.delete_images(shas)
+    except RecapError as e:
+        _fail(f"ERROR: {e}")
+    typer.echo(f"Deleted {len(shas)} image(s). Their files and records are kept in {dest}")
+
+
+@app.command()
+def threshold(
+    image: Annotated[Path, typer.Argument(help="An image file (any recap reads), in a workspace or not.")],
+    channel: Annotated[list[int], typer.Option("--channel", "-c", help="Channel; repeat to merge several.")],
+    weight_channel: Annotated[
+        int | None, typer.Option(help="With several channels: the one multiplied by --weight.")
+    ] = None,
+    weight: Annotated[float, typer.Option(help="Multiplies --weight-channel before merging.")] = 1.0,
+    method: Annotated[str, typer.Option(help="otsu, li or triangle.")] = "otsu",
+    diameter: Annotated[float, typer.Option(help="Typical object diameter, px (sets the defaults below).")] = 40.0,
+    sigma: Annotated[float, typer.Option(help="Smoothing before the threshold, px.")] = 2.0,
+    min_area: Annotated[int | None, typer.Option(help="Smallest object, px (default: a diameter/2 disk).")] = None,
+    h: Annotated[float | None, typer.Option(help="Watershed seed height (default: diameter/8).")] = None,
+    split: Annotated[bool, typer.Option("--split/--no-split", help="Separate touching objects by watershed.")] = True,
+    out: Annotated[Path | None, typer.Option("--out", "-o", help="Save the objects as a label image (.tif).")] = None,
+) -> None:
+    """Threshold one channel, or a merge of channels, and count the objects: the app's Raw image tab.
+
+    \b
+    The classical method on any channel: smooth, threshold (Otsu's method by default), fill holes,
+    drop small objects, then split touching ones by watershed. Several --channel options merge
+    the channels first (each stretched to 0-1, --weight-channel multiplied by --weight, the
+    brightest kept at each pixel; DAPI and ICP8 with the weight on ICP8 is recap's recovery step).
+    Nothing in the workspace changes.
+    Examples:
+      recap threshold raw/unbatched/day79_03.tif -c 0
+      recap threshold day79_03.tif -c 0 -c 1 --weight-channel 1 --weight 1.5 -o merged_objects.tif
+    """
+    import tifffile
+
+    from recap.config import SegmentationConfig
+    from recap.explore import merge
+    from recap.explore import threshold as run_threshold
+    from recap.io import load_channels
+
+    try:
+        img = load_channels(image)
+        seg = SegmentationConfig(diameter=diameter, sigma=sigma, threshold_method=method, min_area=min_area, h=h)
+        if len(channel) > 1 or weight_channel is not None:
+            a, stretched = merge(img, channel, weight_channel, weight), True
+        else:
+            if not 0 <= channel[0] < len(img):
+                raise ConfigError(
+                    f"{image.name} has {len(img)} channel(s) (0-{len(img) - 1}); no channel {channel[0]}."
+                )
+            a, stretched = img[channel[0]], False
+        res = run_threshold(a, seg, split=split, stretched=stretched)
+    except (RecapError, ValidationError, OSError) as e:
+        _fail(f"ERROR: {e}")
+    what = f"channel {channel[0]}" if not stretched else "merge of channels " + ", ".join(map(str, channel))
+    typer.echo(f"{image.name}, {what}: {res.n} object(s); {method} threshold {res.threshold:.3f} (0-1 scale); "
+               f"min area {res.seg.min_area} px" + (f", watershed h {res.seg.h:g}" if split else ""))  # fmt: skip
+    if out is not None:
+        tifffile.imwrite(out, res.labels, compression="zlib")
+        typer.echo(f"Objects saved to {out}")
+
+
+@app.command()
 def validate(target: WsArg = Path(".")) -> None:
     """Check a workspace's settings (or a settings file to start one from) without running anything.
 
@@ -318,6 +426,18 @@ def run(
             help="Comparison run: this settings file instead of recap.yaml's own sections.",
         ),  # fmt: skip
     ] = None,
+    method: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--method",
+            "-m",
+            help="Counting method (repeatable; 'all': every method). "
+            "Default: the workspace's active method (recap modules list).",
+        ),  # fmt: skip
+    ] = None,
+    jobs: Annotated[
+        int, typer.Option("--jobs", "-j", min=1, help="Count this many images at once (worker processes).")
+    ] = 1,
 ) -> None:
     """Run recap on a workspace: every image with its own settings (recap.yaml → batch → image).
 
@@ -331,7 +451,13 @@ def run(
     workspace's .recapignore are left out.
 
     \b
-    Comparing methods: recap run FOLDER --settings other.yaml runs the same images (with their batch
+    Counting methods: every pipeline of the workspace's modules is a method (recap modules list);
+    each keeps its own results. --method NAME counts with that one (repeat it, or --method all, for
+    several: one run each); recap's own is hsv1-nuclei. --jobs N counts N images at a time, in
+    worker processes (each holds its own copy of the model: about N times the memory).
+
+    \b
+    Comparing settings: recap run FOLDER --settings other.yaml runs the same images (with their batch
     and image settings) using other.yaml instead of recap.yaml's own sections, into
     processed/comparisons/<other.yaml's output.directory>/, without the spot check and without
     replacing the images' results. Then recap report FOLDER compares it with the workspace's results.
@@ -355,20 +481,32 @@ def run(
     session = FijiSession(loc.folder if loc else None,
                           ws.folder("fiji") / f"session_{dt.datetime.now():%Y%m%d_%H%M%S}")  # fmt: skip
     counter = FijiCounter(session, cfg.validation.count_infected, ask_import=lambda q: typer.confirm(q, default=True))
+    from recap.modules.manager import ModuleManager
+
     try:
-        images = list(image or [])
-        if out_of_date:
-            ws.scan()
-            stale = set(ws.out_of_date())
-            images = [ws.current_path(p) for p in (images or ws.images(cfg))]
-            images = [p for p in images if file_sha256(p) in stale]
-            if not images:
-                typer.echo("Every image is up to date.")
-                return
-            typer.echo(f"{len(images)} image(s) not run yet or out of date.")
-        full = not images  # the spot check samples the whole workspace, as Run all in the app
-        result = run_workspace(ws, images or None, _terminal_decide, counter=counter,
-                               spot_check=full and not no_spot_check, settings_file=settings)  # fmt: skip
+        methods = [None]
+        if method:
+            known = [m.id for m in ModuleManager(ws.root).methods()]
+            methods = known if "all" in method else list(dict.fromkeys(method))
+        result = None
+        for m in methods:
+            images = list(image or [])
+            label = f" ({m})" if m else ""
+            if out_of_date:
+                ws.scan()
+                stale = set(ws.out_of_date(m))
+                images = [ws.current_path(p) for p in (images or ws.images(cfg))]
+                images = [p for p in images if file_sha256(p) in stale]
+                if not images:
+                    typer.echo(f"Every image is up to date{label}.")
+                    continue
+                typer.echo(f"{len(images)} image(s) not run yet or out of date{label}.")
+            full = not images  # the spot check samples the whole workspace, as Run all in the app
+            result = run_workspace(ws, images or None, _terminal_decide, counter=counter,
+                                   spot_check=full and not no_spot_check, settings_file=settings, method=m,
+                                   jobs=jobs)  # fmt: skip
+            if result.status == "cancelled":
+                break
     except ConfigError as e:
         _fail(f"Invalid configuration:\n{e}")
     except Cancelled as e:
@@ -377,32 +515,48 @@ def run(
         _fail(f"ERROR: {e}")
     finally:
         session.close()
-    if result.status == "cancelled":
+    if result is not None and result.status == "cancelled":
         raise typer.Exit(1)
 
 
 @app.command()
-def status(target: WsArg = Path(".")) -> None:
+def status(
+    target: WsArg = Path("."),
+    method: Annotated[
+        str | None, typer.Option("--method", "-m", help="Counting method (default: the active one).")
+    ] = None,
+) -> None:
     """List the images in a workspace and what has been done to each.
 
     Scans the folder (images, `recap run` outputs, manual_counts CSVs) into recap-data/recap.db,
-    then prints one line per image: batch, latest program count, whether it is up to date with
-    its settings, manual counts and who made them, corrected masks, own settings and QC flags.
+    then prints one line per image for one counting method (default: the active one): batch, that
+    method's latest count, whether it is up to date with its settings, the latest manual count and
+    who made the counts, how many manual counts, corrected masks, own settings and QC flags.
     """
     ws = _ws(target, settings=False)
     found = ws.scan()
-    rows = ws.status()
+    try:
+        if method:
+            from recap.modules.manager import ModuleManager
+
+            ModuleManager(ws.root).method(method)  # (an unknown method: say so)
+        rows = ws.status(method)
+    except RecapError as e:
+        _fail(str(e))
     typer.echo(f"{ws.root}  ({len(rows)} images; new or changed: {found['images']} images, {found['runs']} runs, "
                f"{found['counts']} counts)")  # fmt: skip
+    typer.echo(f"counting method: {method or ws.active_method()}")
     if not ws.has_settings:
         typer.echo(f"No recap.yaml yet: recap init {ws.root} --from <settings file>")
-    typer.echo(f"\n{'image':36} {'batch':14} {'program':>12} {'state':11} {'manual':>16} {'edited':>6} own  qc")
+    typer.echo(f"\n{'image':36} {'batch':14} {'program':>12} {'state':11} {'manual':>16} {'counts':>6} "
+               f"{'edited':>6} own  qc")  # fmt: skip
     for r in rows:
         prog = f"{r['n_nuclei']} / {r['n_infected']}+" if r["n_nuclei"] is not None else "-"
         man = f"{r['manual_nuclei']} ({r['counted_by']})" if r["manual_counts"] else "-"
         typer.echo(
             f"{r['name'][:36]:36} {(r['batch'] or '-')[:14]:14} {prog:>12} {r['state']:11} {man[:16]:>16} "
-            f"{r['edited_masks'] or '-':>6} {'yes' if r['own_settings'] else '-':3}  {r['qc_flags'] or ''}"
+            f"{r['manual_counts']:>6} {r['edited_masks'] or '-':>6} {'yes' if r['own_settings'] else '-':3}  "
+            f"{r['qc_flags'] or ''}"
         )
 
 
@@ -583,8 +737,8 @@ def report(
     """Compare recap's counts with the manual counts across all images.
 
     \b
-    For a workspace: its results (each image's latest run) and each comparison run against every
-    manual count in it (the app: More > Report).
+    For a workspace: its results (each image's latest run of each counting method) and each
+    comparison run against every manual count in it (the app: More > Report).
     For run folders: recap report processed/runs/DATE processed/comparisons/NAME -m recap-data/recap.db
     Writes program_counts.csv, vs_manual.csv (per image, method and counter), method_agreement.csv,
     inter_rater.csv, summary.csv (bias, limits of agreement, VRC+ agreement, missed/merged/extra),
@@ -703,6 +857,63 @@ def desktop_icon(
         typer.echo("No recap icons found.")
     elif created:
         typer.echo(f"The icon runs: {' '.join(desktop.launch_command().argv)}")
+
+
+@app.command()
+def uninstall(
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask first.")] = False,
+    all_versions: Annotated[
+        bool, typer.Option("--all-versions", help="Also delete older installed versions next to this one.")
+    ] = False,
+    remove_settings: Annotated[
+        bool,
+        typer.Option(
+            "--remove-settings",
+            help="Also your recap settings (Fiji location, name, logs, saved sign-ins, downloaded modules).",
+        ),
+    ] = False,
+    remove_model: Annotated[
+        bool,
+        typer.Option(
+            "--remove-model",
+            help="Also the pretrained StarDist model in ~/.keras and the assistant's built-in AI model "
+            "(shared by every recap install).",
+        ),
+    ] = False,
+) -> None:
+    """Remove the installed recap: the program, its desktop icons and its Settings > Apps entry.
+
+    \b
+    Your workspaces (images, counts, corrected masks, settings, trained models) are never touched.
+    The program's folder is deleted a moment after recap closes. In the app: Images tab > More >
+    Uninstall recap... From a source folder (pixi) only the icons are removed.
+    Example:
+      recap uninstall --all-versions
+    """
+    from recap import uninstall as u
+
+    p = u.plan(all_versions, remove_settings, remove_model)
+    try:
+        u.check_not_source(p)
+    except RecapError as e:
+        _fail(str(e))
+    typer.echo("This removes:")
+    for line in p.lines():
+        typer.echo(f"  {line}")
+    if p.install is None:
+        typer.echo("  (recap runs from a source folder here: that folder is not deleted)")
+    elif not all_versions and u.other_versions(p.install):
+        typer.echo(f"  (kept: {len(u.other_versions(p.install))} older version(s); --all-versions removes them too)")
+    typer.echo("Your workspaces are not touched.")
+    if not yes and not typer.confirm("Uninstall?"):
+        raise typer.Exit(1)
+    try:
+        done = u.uninstall(p)
+    except (RecapError, OSError) as e:
+        _fail(f"ERROR: {e}")
+    for line in done:
+        typer.echo(f"  {line}")
+    typer.echo("recap is uninstalled. You can close this window.")
 
 
 # ---------------------------------------------------------------- batches and settings levels
@@ -966,28 +1177,36 @@ def tune(
         str | None,
         typer.Option("--apply-to", help="Use the best values right away: 'workspace' or 'batch:NAME'."),
     ] = None,
+    method: Annotated[
+        str | None, typer.Option("--method", "-m", help="Counting method to tune (default: the active one).")
+    ] = None,
 ) -> None:
-    """Find better settings by scoring them against your corrected masks.
+    """Find better settings for recap's first masks by comparing its counts with your manual counts.
 
-    Tries combinations of the settings that matter most (VRC weight, StarDist threshold, fragment
-    merging, focus / circularity / border filters) on the workspace's images that have a corrected
-    mask. Each is scored by matching nuclei to the corrected mask (F1: balance of real nuclei found
-    and extra nuclei avoided). All trials are kept in the workspace. --apply-to writes the best
-    values into recap.yaml or a batch (the app: Tuning > Apply).
+    Tries combinations of the settings of the unsupervised steps (VRC weight; StarDist's or the
+    classical method's thresholds; fragment merging; focus, roundness and border filters; and, if
+    your counts recorded VRC+, the infection call) on the workspace's images that were counted
+    by hand. Each is scored by how far recap's counts are from yours: nuclei (as a % of your
+    count) plus % VRC+ (in percentage points). All trials are kept in the workspace. --apply-to
+    writes the best values into recap.yaml or a batch (the app: Tuning > Apply). Corrected masks
+    are for `recap train`, the next step. A module's counting method (--method) tries the option
+    values its module lists instead.
     """
-    from recap.tune import apply_tuned
+    from recap.tune import apply_tuned, describe
     from recap.tune import tune as run_tune
 
     ws = _ws(target)
     try:
-        res = run_tune(ws, trials, seed, progress=lambda i, n, r: typer.echo(f"  {i}/{n}: F1 {r['f1']:.3f}"))
+        res = run_tune(ws, trials, seed,
+                       progress=lambda i, n, r: typer.echo(f"  {i}/{n}: nuclei off by {r['count_error']:.1%}"
+                                                           + (f", % VRC+ by {r['vrc_error']:.1f} pts"
+                                                              if r.get("vrc_error") is not None else "")),
+                       method=method)  # fmt: skip
     except RecapError as e:
         _fail(f"ERROR: {e}")
-    b, t = res.baseline, res.best_scores
-    typer.echo(f"\nYour settings:  F1 {b['f1']:.3f}  precision {b['precision']:.3f}  recall {b['recall']:.3f}  "
-               f"count error {b['count_error']:.1%}")  # fmt: skip
-    typer.echo(f"Best found:     F1 {t['f1']:.3f}  precision {t['precision']:.3f}  recall {t['recall']:.3f}  "
-               f"count error {t['count_error']:.1%}")  # fmt: skip
+    typer.echo(f"\nOn {len(res.references)} image(s) counted by hand:")
+    typer.echo(f"Your settings:  {describe(res.baseline)}")
+    typer.echo(f"Best found:     {describe(res.best_scores)}")
     for k, v in res.best_params.items():
         typer.echo(f"  {k}: {v}")
     typer.echo(f"\nAll trials: {res.best_config.parent / 'trials.csv'}")
@@ -1005,7 +1224,12 @@ def tune(
 @app.command()
 def train(
     target: WsArg = Path("."),
-    method: Annotated[str, typer.Option(help="stardist or cellpose (cellpose: untested).")] = "stardist",
+    method: Annotated[
+        str,
+        typer.Option(
+            help="stardist or cellpose (recap's own method; cellpose: untested), or a module's counting method."
+        ),
+    ] = "stardist",
     start: Annotated[
         str | None,
         typer.Option(help="Model to start from: a version (v2), a name or a folder. Default: the one in use."),
@@ -1023,22 +1247,31 @@ def train(
     validation images, so you can see whether training helped. Use a version with
     `recap models use vN` (or --use; the app: Training > Use selected version).
     Training runs on the CPU: expect minutes to an hour depending on images and epochs.
+
+    A module's counting method that can learn (recap modules list: "training") trains with its
+    own code on the same corrected masks, with each nucleus's VRC+ / VRC- (your marks, else
+    recap's call); --start, --epochs and --steps are for StarDist and Cellpose only.
     """
     from recap.train import train as run_train
+    from recap.train import train_method, use_method_model
 
     ws = _ws(target)
+    own = method in ("stardist", "cellpose")
     try:
-        res = run_train(ws, method, start, epochs, steps, val_fraction, note=note, progress=typer.echo)
+        if own:
+            res = run_train(ws, method, start, epochs, steps, val_fraction, note=note, progress=typer.echo)
+        else:
+            res = train_method(ws, method, val_fraction, note=note, progress=typer.echo)
     except RecapError as e:
         _fail(f"ERROR: {e}")
     n, s0 = res.metrics["new"], res.metrics["start"]
     typer.echo(f"\nSaved {res.family} v{res.version}: {res.path}")
-    typer.echo(f"Validation F1: new {n['f1']:.3f}, starting model {s0['f1']:.3f}")
+    typer.echo(f"Validation F1: new {n['f1']:.3f}, " + ("starting model" if own else "without it") + f" {s0['f1']:.3f}")
     if use:
-        ws.use_model(res.family, res.version)
+        ws.use_model(res.family, res.version) if own else use_method_model(ws, method, res.version)
         typer.echo(f"This workspace now uses v{res.version}. Rerun: recap run --out-of-date")
     else:
-        typer.echo(f"To use it:  recap models use v{res.version}")
+        typer.echo(f"To use it:  recap models use v{res.version}" + ("" if own else f" --method {method}"))
 
 
 models_app = typer.Typer(rich_markup_mode=None)
@@ -1053,6 +1286,13 @@ def models_list(target: WsArg = Path(".")) -> None:
     if not rows:
         typer.echo("No trained models yet (recap train).")
     in_use = {f: ws.model_in_use(f) for f in ("stardist", "cellpose")} if ws.has_settings else {}
+    if ws.has_settings:
+        from recap.modules.manager import ModuleManager
+        from recap.train import method_model_in_use
+
+        for m in ModuleManager(ws.root).methods():
+            if m.can_train and not m.builtin:
+                in_use[m.family] = method_model_in_use(ws, m.id)
     for m in rows:
         new = (m["metrics"] or {}).get("new", {})
         cmp = (m["metrics"] or {}).get("compare", {})
@@ -1069,7 +1309,7 @@ def models_list(target: WsArg = Path(".")) -> None:
 @models_app.command("compare")
 def models_compare(
     target: WsArg = Path("."),
-    method: Annotated[str, typer.Option(help="stardist or cellpose.")] = "stardist",
+    method: Annotated[str, typer.Option(help="stardist or cellpose, or a module's counting method.")] = "stardist",
 ) -> None:
     """Score the model in use and every saved version on all images with corrected masks.
 
@@ -1078,15 +1318,18 @@ def models_compare(
     """
     import pandas as pd
 
-    from recap.train import compare_models
+    from recap.train import compare_method_models, compare_models
 
     ws = _ws(target)
     try:
-        rows = compare_models(ws, method, progress=typer.echo)
+        if method in ("stardist", "cellpose"):
+            rows = compare_models(ws, method, progress=typer.echo)
+        else:
+            rows = compare_method_models(ws, method, progress=typer.echo)
     except RecapError as e:
         _fail(f"ERROR: {e}")
     df = pd.DataFrame(rows)
-    out = ws.folder("models") / f"compare_{method}.csv"
+    out = ws.folder("models") / f"compare_{method.replace(':', '+')}.csv"
     df.to_csv(out, index=False)
     typer.echo("\n" + df.to_string(index=False) + f"\n\nSaved: {out}")
 
@@ -1095,14 +1338,23 @@ def models_compare(
 def models_use(
     version: Annotated[str, typer.Argument(help="A version (v2) or 'standard' for the model recap ships with.")],
     target: WsArg = Path("."),
-    method: Annotated[str, typer.Option(help="stardist or cellpose.")] = "stardist",
+    method: Annotated[str, typer.Option(help="stardist or cellpose, or a module's counting method.")] = "stardist",
 ) -> None:
-    """Segment the whole workspace with this model version (written into recap.yaml)."""
+    """Segment the whole workspace with this model version (written into recap.yaml).
+
+    For a module's counting method, 'standard' means without a trained version."""
+    from recap.train import use_method_model
+
     ws = _ws(target)
     v = None if version.lower() == "standard" else version.lstrip("v")
     if v is not None and not v.isdigit():
         _fail("Give a version such as v2, or 'standard'.")
     try:
+        if method not in ("stardist", "cellpose"):
+            value = use_method_model(ws, method, int(v) if v else None)
+            typer.echo(f"recap.yaml: {method} uses {value or 'no trained version'}.\nIts images are now out of "
+                       "date: recap run --out-of-date --method " + method)  # fmt: skip
+            return
         value = ws.use_model(method, int(v) if v else None)
     except RecapError as e:
         _fail(f"ERROR: {e}")
@@ -1166,6 +1418,12 @@ def models_import(
 # ---------------------------------------------------------------- fiji
 fiji_app = typer.Typer(rich_markup_mode=None)
 app.add_typer(fiji_app, name="fiji")
+from recap.cli_modules import modules_app  # noqa: E402
+
+app.add_typer(modules_app, name="modules", help="Modules: what a workspace counts and analyses with, pinned, shared.")
+from recap.cli_ai import ai_app  # noqa: E402
+
+app.add_typer(ai_app, name="ai", help="The assistant: chat about a workspace, sign in, data policy, module drafts.")
 
 
 def _fiji_location(workspace: Path | None):

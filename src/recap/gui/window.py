@@ -1,12 +1,16 @@
 """recap's own window: napari's image canvas without napari's menus, layer list or layer controls,
-and one side panel with four tabs.
+and one side panel with six tabs.
 
     Images        the workspace, its images, running recap, batches, adding images (main_panel.py)
+    Raw image     every channel, its colour and brightness; thresholding and watershed (channelview.py)
+    Masks         the mask over the channels: VRC+ / VRC- on or off, outlines or the nuclei only
     Count         click = VRC-, Shift+click = VRC+, right-click = remove; totals, undo, save
     Fix outlines  draw a missed nucleus, delete, split with a line, merge two; undo, save
     Settings      Guided mode: the image's settings with a live preview (guided.py)
 
-Each tab shows only its own layers. What the tabs do to the data is in editing.py (no Qt).
+Each tab shows only its own layers. Under the image: the Show bar (stains, brightness, the lock that
+stops panning and zooming, the outline width) and a legend of the current tab's colours.
+What the tabs do to the data is in editing.py and explore.py (no Qt).
 `recap gui --napari` opens the full napari with recap's panels instead.
 """
 
@@ -39,6 +43,18 @@ from qtpy.QtWidgets import (
 
 from recap.errors import RecapError
 from recap.gui import common as C
+from recap.gui.channelview import (
+    EXCLUDED,
+    NEW,
+    OBJECTS,
+    PAGES,
+    VRC_NEG,
+    VRC_POS,
+    ChannelPage,
+    lock_button,
+    swatch,
+    width_box,
+)
 from recap.gui.editing import CountEdit, OutlineEdit
 from recap.gui.guided import PREVIEW_LAYERS, GuidedPage
 from recap.gui.main_panel import RecapPanel
@@ -49,12 +65,16 @@ EXTRAS = {  # layers without a layer list: a checkbox each, shown only in these 
     "recovered (DAPI + ICP8)": ("settings",),
     "preview: excluded": ("settings",),
 }
-TABS = ("images", "count", "outlines", "settings")
+TABS = ("images", "raw", "masks", "count", "outlines", "settings")
+TAB_LABELS = ("Images", "Raw image", "Masks", "Count", "Fix outlines", "Settings")
 COUNT_LAYER = "count"
 DRAW_LAYER = "drawing"
+MARK_LAYER = "VRC marks"  # (Fix outlines: a person's VRC+ / VRC- marks)
 COLOURS = {0: "deepskyblue", 1: "orange"}  # VRC-, VRC+
 HELP = {
     "images": "Double-click an image to open it.   Zoom: scroll · Pan: drag",
+    "raw": "Every channel of the file · Zoom: scroll · Pan: drag",
+    "masks": "The saved mask over the channels · Zoom: scroll · Pan: drag",
     "count": "Click = VRC- · Shift+click = VRC+ · Right-click = remove · Ctrl+Z = undo · Zoom: scroll · Pan: drag",
     "outlines": "Choose a tool on the right · Ctrl+Z = undo · Zoom: scroll · Pan: drag (except while drawing)",
     "settings": "Change a setting and the outlines update · VRC+ magenta, VRC- cyan · Zoom: scroll · Pan: drag",
@@ -63,6 +83,15 @@ HELP = {
 
 def _is_mask(name: str) -> bool:
     return name.startswith("nuclei")
+
+
+def _is_edited(name: str) -> bool:
+    """The mask layer shows a corrected mask (not the method's own)."""
+    return "edited" in name or "corrected" in name
+
+
+def _page_layer(name: str) -> bool:
+    return name.startswith(tuple(PAGES.values()))
 
 
 def _mods(event) -> set[str]:
@@ -140,7 +169,8 @@ class CountTab(QWidget):
 
         self.edit = CountEdit()
         self.saved_points = []
-        mine = [c for c in C.STATE.workspace.counts(sha) if c.counted_by == default_counter_name() and c.points]
+        counts = C.STATE.workspace.counts(sha) if sha else []  # (None: the open image was deleted)
+        mine = [c for c in counts if c.counted_by == default_counter_name() and c.points]
         self._last = mine[-1] if mine else None
         self.resume.setVisible(self._last is not None)
         if self._last is not None:
@@ -173,6 +203,11 @@ class CountTab(QWidget):
             self.edit.points = []
             self.redraw()
 
+    def discard(self) -> None:
+        """Back to the saved points (none if this image's count was not saved here)."""
+        self.edit = CountEdit(list(self.saved_points))
+        self.redraw()
+
     def continue_last(self) -> None:
         if self._last is not None:
             self.edit = CountEdit([(y, x, c) for x, y, c in self._last.points])
@@ -180,18 +215,21 @@ class CountTab(QWidget):
             self.resume.hide()
             self.redraw()
 
-    def save(self) -> None:
+    def save(self) -> bool:
+        """Save the count; False if nothing was saved."""
         from recap.counting import save_count
 
         if C.STATE.sha is None or not self.edit.points:
-            return self.win.say("Nothing to save: click the nuclei first.")
+            self.win.say("Nothing to save: click the nuclei first.")
+            return False
         name = C.counter_name(self)
         if name is None:
-            return
+            return False
         mc = save_count(C.STATE.workspace, C.STATE.sha, self.edit.for_saving(), name, "recap")
         self.saved_points = list(self.edit.points)
         C.STATE.changed()
         self.win.say(f"Count saved: {mc.nuclei} nuclei, {mc.infected} VRC+, by {mc.counted_by}.")
+        return True
 
     def show_totals(self) -> None:
         neg, pos = self.edit.totals
@@ -222,12 +260,18 @@ class OutlinesTab(QWidget):
         "delete": ("Delete", "Click an object that is not a nucleus (debris, a fragment)."),
         "split": ("Split", "Drag a line across two nuclei that were joined."),
         "merge": ("Merge", "Click one piece, then the other piece of the same nucleus."),
+        "vrc": (
+            "VRC+ / VRC-",
+            "Click a nucleus to mark it VRC+, Shift+click to mark it VRC-, right-click to clear your mark "
+            "(then recap's call counts). Marked nuclei show a dot: orange VRC+, blue VRC-.",
+        ),
     }
 
     def __init__(self, win: RecapWindow):
         super().__init__()
         self.win = win
         self.edit: OutlineEdit | None = None
+        self.saved_labels: np.ndarray | None = None  # the mask as last saved (Discard goes back to it)
         self.tool = "draw"
         self._first: int | None = None
         lay = QVBoxLayout(self)
@@ -275,12 +319,49 @@ class OutlinesTab(QWidget):
 
     def image_opened(self, sha: str) -> None:
         layer = self.mask_layer()
-        self.edit = OutlineEdit(layer.data) if layer is not None else None
+        self.saved_labels = np.array(layer.data, copy=True) if layer is not None else None
+        try:
+            info = C.STATE.workspace.corrected_mask(sha) if C.STATE.workspace is not None and sha else None
+        except RecapError:  # (an image that was just deleted)
+            info = None
+        self.saved_marks = dict(info["vrc"]) if info and layer is not None and _is_edited(layer.name) else {}
+        self.edit = OutlineEdit(layer.data, self.saved_marks) if layer is not None else None
         self._first = None
         self.show_state()
+        self.show_marks()
+
+    def show_marks(self) -> None:
+        """A dot on each nucleus the person marked: orange VRC+, blue VRC-."""
+        from scipy import ndimage as ndi
+
+        marks = self.edit.current_marks() if self.edit is not None else {}
+        pts, colours = [], []
+        if marks:
+            labs = sorted(marks)
+            centres = ndi.center_of_mass(np.ones_like(self.edit.labels), self.edit.labels, labs)
+            for lab, (y, x) in zip(labs, centres, strict=True):
+                pts.append((y, x))
+                colours.append("orange" if marks[lab] else "deepskyblue")
+        data = np.array(pts) if pts else np.empty((0, 2))
+        if MARK_LAYER in self.viewer.layers:
+            layer = self.viewer.layers[MARK_LAYER]
+            layer.data = data
+        elif pts:
+            layer = self.viewer.add_points(data, name=MARK_LAYER, size=7, border_width=0)
+            layer.mode = "pan_zoom"
+        else:
+            return
+        if colours:
+            layer.face_color = colours
 
     def unsaved(self) -> bool:
-        return self.edit is not None and self.edit.changed
+        if self.edit is None or not self.edit.changed:
+            return False
+        return (
+            self.saved_labels is None
+            or not np.array_equal(self.edit.labels, self.saved_labels)
+            or self.edit.current_marks() != getattr(self, "saved_marks", {})
+        )
 
     def set_tool(self, tool: str) -> None:
         self.tool, self._first = tool, None
@@ -296,8 +377,10 @@ class OutlinesTab(QWidget):
         if self.edit is None:
             self.state.setText("No outlines for this image yet: run it first (Images > Run selected).")
         else:
+            m = self.edit.current_marks()
+            marked = f"  ·  marked VRC+ {sum(m.values())}, VRC- {len(m) - sum(m.values())}" if m else ""
             self.state.setText(
-                f"{self.edit.n_nuclei} nuclei" + ("  ·  <b>unsaved changes</b>" if self.edit.changed else "")
+                f"{self.edit.n_nuclei} nuclei{marked}" + ("  ·  <b>unsaved changes</b>" if self.edit.changed else "")
             )
 
     def _update(self) -> None:
@@ -305,6 +388,7 @@ class OutlinesTab(QWidget):
         if layer is not None and self.edit is not None:
             layer.data = self.edit.labels
         self.show_state()
+        self.show_marks()
 
     def show_path(self, path) -> None:
         data = [np.asarray(path)] if len(path) > 1 else []
@@ -314,8 +398,9 @@ class OutlinesTab(QWidget):
             layer = self.viewer.add_shapes(data, shape_type="path", name=DRAW_LAYER, edge_color="yellow", edge_width=2)
             layer.mode = "pan_zoom"
 
-    def finish(self, start, path, moved: bool) -> None:
-        """A click (moved=False) or a drag along path, with the current tool."""
+    def finish(self, start, path, moved: bool, modifiers: tuple = (), button: int = 1) -> None:
+        """A click (moved=False) or a drag along path, with the current tool (VRC marks: Shift for
+        VRC-, the right button to clear)."""
         self.show_path([])
         if self.edit is None:
             return self.win.say("No outlines to edit: run this image first.")
@@ -329,6 +414,12 @@ class OutlinesTab(QWidget):
         elif self.tool == "delete" and not moved:
             if not self.edit.delete_at(y, x):
                 self.win.say("Click inside an outline to delete it.")
+        elif self.tool == "vrc" and not moved:
+            vrc = None if button == 2 else ("Shift" not in modifiers)
+            lab = self.edit.mark(y, x, vrc)
+            if lab is None:
+                return self.win.say("Click inside an outline.")
+            self.win.say({True: "Marked VRC+.", False: "Marked VRC-.", None: "Mark cleared: recap's call counts."}[vrc])
         elif self.tool == "merge" and not moved:
             lab = self.edit.label_at(y, x)
             if not lab:
@@ -345,20 +436,35 @@ class OutlinesTab(QWidget):
         if self.edit is not None and self.edit.undo():
             self._update()
 
-    def save(self) -> None:
-        if C.STATE.sha is None or self.edit is None:
+    def discard(self) -> None:
+        """Back to the mask as it was saved (or as recap made it)."""
+        if self.saved_labels is None:
             return
+        self.edit = OutlineEdit(self.saved_labels, getattr(self, "saved_marks", {}))
+        self._first = None
+        self._update()
+        self.show_path([])
+
+    def save(self) -> bool:
+        """Save the corrected mask; False if nothing was saved."""
+        if C.STATE.sha is None or self.edit is None:
+            return False
         name = C.counter_name(self)
         if name is None:
-            return
-        path = C.STATE.workspace.save_mask(C.STATE.sha, self.edit.labels, edited_by=name)
+            return False
+        marks = self.edit.current_marks()
+        path = C.STATE.workspace.save_mask(C.STATE.sha, self.edit.labels, edited_by=name, vrc=marks)
+        self.saved_labels = self.edit.labels.copy()
+        self.saved_marks = marks
         self.edit.changed = False
         layer = self.mask_layer()
         if layer is not None:
             layer.name = "nuclei (edited)"
         C.STATE.changed()
         self.show_state()
-        self.win.say(f"Saved {path.name}: the reference for tuning and training.")
+        extra = f", with {len(marks)} VRC mark(s)" if marks else ""
+        self.win.say(f"Saved {path.name}{extra}: a reference for training the model.")
+        return True
 
 
 # =============================================================================================
@@ -379,6 +485,14 @@ class ViewBox(QGroupBox):
         self.extra_on: dict[str, bool] = {}  # remembered between images
         self.extra_boxes: dict[str, QCheckBox] = {}
         self.bright_label = QLabel("brightness")
+        self.lock = lock_button(lambda on: self.win.drawing_tool_changed())
+        self.width = width_box(self.win.set_outline_width)
+        self.lay.addWidget(self.lock)
+        self.lay.addWidget(self.width)
+
+    @property
+    def locked(self) -> bool:
+        return self.lock.isChecked()
 
     def image_opened(self) -> None:
         for b in self.boxes:
@@ -387,6 +501,8 @@ class ViewBox(QGroupBox):
         self.extra_boxes = {}
         while self.lay.count():
             self.lay.takeAt(0)
+        self.lay.addWidget(self.lock)
+        self.lay.addWidget(self.width)
         self.base = {}
         for layer in self.win.channel_layers():
             box = QCheckBox(layer.name)
@@ -409,9 +525,18 @@ class ViewBox(QGroupBox):
         self.show_for(self.win.current_tab())
 
     def show_for(self, tab: str) -> None:
-        """Only the extras that belong to this tab are offered."""
+        """Only the extras that belong to this tab are offered; the Raw image and Masks tabs have
+        their own channel controls."""
         for name, box in self.extra_boxes.items():
             box.setVisible(tab in EXTRAS[name])
+        for b in self.boxes:
+            if b not in self.extra_boxes.values():
+                b.setVisible(tab not in PAGES)
+        self.bright_label.setVisible(tab not in PAGES)
+        self.slider.setVisible(tab not in PAGES)
+
+    def checked(self, name: str) -> bool:
+        return next((b.isChecked() for b in self.boxes if b.text() == name), True)
 
     def brightness(self, value: int) -> None:
         f = value / 100
@@ -453,6 +578,9 @@ class RecapWindow(QMainWindow):
         self.view = ViewBox(self)
         self.view_bar = sideways(self.view)
         l_lay.addWidget(self.view_bar)
+        self.legend = QLabel()
+        self.legend.setWordWrap(True)
+        l_lay.addWidget(self.legend)
         self.help = QLabel()
         self.help.setWordWrap(True)
         self.help.setStyleSheet("color: gray")
@@ -464,13 +592,21 @@ class RecapWindow(QMainWindow):
         self.guided = GuidedPage(self.viewer)
         self.images = RecapPanel(self.viewer, modes=False, guided=self.guided)
         self.images.confirm_leave = self.confirm_leave
+        self.guided.channels_changed.connect(self._channels_changed)
+        from recap.gui.method_settings import SettingsTab
+
+        self.settings = SettingsTab(self.guided, self.viewer)  # (a module method's settings, or recap's own)
+        self.settings.method_page.saved.connect(self.images._settings_saved)
         r_lay.addWidget(self.images.banner)  # out-of-date banner and messages: above every tab
         r_lay.addWidget(self.images.msg)
         self.tabs = QTabWidget()
         self.count = CountTab(self)
         self.outlines = OutlinesTab(self)
-        pages = (self.images, self.count, self.outlines, self.guided)
-        for w, label in zip(pages, ("Images", "Count", "Fix outlines", "Settings")):
+        self.raw = ChannelPage(self.viewer, "raw", on_new_window=lambda: self.page_window("raw"))
+        self.masks = ChannelPage(self.viewer, "masks", on_new_window=lambda: self.page_window("masks"))
+        self.page_windows: list = []
+        pages = (self.images, self.raw, self.masks, self.count, self.outlines, self.settings)
+        for w, label in zip(pages, TAB_LABELS, strict=True):
             self.tabs.addTab(scrolling(w), label)
         self._tab = 0
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -487,14 +623,17 @@ class RecapWindow(QMainWindow):
         split.setStretchFactor(1, 1)
         self.split = split
         self.setCentralWidget(split)
-        for k in range(4):
+        for k in range(len(TABS)):
             QShortcut(QKeySequence(f"Ctrl+{k + 1}"), self, activated=lambda k=k: self.tabs.setCurrentIndex(k))
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self.undo)
 
         C.STATE.on_open.append(self.image_opened)
         C.STATE.on_changed.append(self.fill_images)
         C.STATE.on_workspace.append(lambda ws: self.fill_images())
+        C.STATE.on_workspace.append(lambda ws: self.fill_methods())
+        C.STATE.on_changed.append(self.fill_methods)  # (modules added, removed, chosen)
         self.viewer.mouse_drag_callbacks.append(self._mouse)
+        self.viewer.layers.events.inserted.connect(self._layer_added)
         self._tab_changed(0)
 
     # ---- top bar: add images, move between images ---------------------------------------------------
@@ -508,9 +647,28 @@ class RecapWindow(QMainWindow):
         add.setMenu(menu)
         row.addWidget(add)
         jobs = QPushButton("Tuning and training")
-        jobs.setToolTip("Workspace-wide jobs that use the corrected masks: tune settings, train a model")
+        jobs.setToolTip("Workspace-wide jobs: tune settings (from the manual counts), train a model (from the "
+                        "corrected masks)")  # fmt: skip
         jobs.clicked.connect(self.show_jobs)
         row.addWidget(jobs)
+        mods = QPushButton("Modules")
+        mods.setToolTip("The workspace's modules: add, version, share, run analyses; drafts the assistant wrote")
+        mods.clicked.connect(self.show_modules)
+        row.addWidget(mods)
+        ai = QPushButton("Assistant")
+        ai.setToolTip("Ask an AI (Claude, Copilot, ...) about this workspace; it can write modules for you")
+        ai.clicked.connect(self.show_assistant)
+        row.addWidget(ai)
+        row.addSpacing(12)
+        row.addWidget(QLabel("Method:"))
+        self.method_box = QComboBox()
+        self.method_box.setToolTip(
+            "The counting method the window shows: its counts and states in the Images table, its outlines, "
+            "its settings, tuning and training. Every method keeps its own results; Run counts with this one."
+        )
+        self.method_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.method_box.activated.connect(self._method_chosen)
+        row.addWidget(self.method_box)
         row.addStretch()
         prev = QPushButton("◀")
         prev.setFixedWidth(32)
@@ -529,11 +687,54 @@ class RecapWindow(QMainWindow):
             row.addWidget(w)
         return row
 
+    def fill_methods(self) -> None:
+        """The top bar's counting methods (every pipeline of the workspace's modules)."""
+        from recap.modules.manager import ModuleManager
+
+        ws = C.STATE.workspace
+        self.method_box.blockSignals(True)
+        self.method_box.clear()
+        if ws is not None:
+            try:
+                mm = ModuleManager(ws.root)
+                active = mm.spec().pipeline
+                for m in mm.methods():
+                    self.method_box.addItem(m.id, m.id)
+                    self.method_box.setItemData(self.method_box.count() - 1, m.title, Qt.ItemDataRole.ToolTipRole)
+                self.method_box.setCurrentIndex(max(self.method_box.findData(active), 0))
+            except RecapError as e:
+                self.method_box.addItem("(modules: see Modules)", None)
+                self.method_box.setToolTip(str(e))
+        self.method_box.blockSignals(False)
+
+    def _method_chosen(self, index: int) -> None:
+        from recap.modules.manager import ModuleManager
+
+        ws, method = C.STATE.workspace, self.method_box.itemData(index)
+        if ws is None or method is None or method == ws.active_method():
+            return
+        if not self.confirm_leave():  # (unsaved counts, outlines or settings of the other method)
+            return self.fill_methods()
+        try:
+            ModuleManager(ws.root).use_pipeline(method)
+        except RecapError as e:
+            self.images.say(str(e))
+            return self.fill_methods()
+        self.images.say(f"Showing {method}: its counts, states, outlines and settings.")
+        C.STATE.changed()
+        if C.STATE.sha:
+            self.images.open_image(C.STATE.sha, keep_view=True)  # (its outlines)
+            if self.current_tab() == "settings":
+                self.settings.load(C.STATE.sha, force=True)
+                self.settings.schedule()
+
     def closeEvent(self, event):  # noqa: N802 (Qt name)
         """Closing asks about unsaved counts, outlines and settings, and closes Fiji if recap started it."""
         if not self.confirm_leave():
             event.ignore()
             return
+        for w in self.page_windows:
+            w.close()
         if self.images._fiji is not None:
             self.images._fiji.close()
         super().closeEvent(event)
@@ -554,6 +755,27 @@ class RecapWindow(QMainWindow):
         self._jobs.show()
         self._jobs.raise_()
         return self._jobs
+
+    def show_modules(self):
+        """The Modules window (recap.gui.modules_window)."""
+        from .modules_window import ModulesWindow
+
+        if getattr(self, "_modules", None) is None:
+            self._modules = ModulesWindow(self)
+        self._modules.refresh()
+        self._modules.show()
+        self._modules.raise_()
+        return self._modules
+
+    def show_assistant(self):
+        """The Assistant window (recap.gui.assistant)."""
+        from .assistant import AssistantWindow
+
+        if getattr(self, "_assistant", None) is None:
+            self._assistant = AssistantWindow(self)
+        self._assistant.show()
+        self._assistant.raise_()
+        return self._assistant
 
     def fill_images(self, *_) -> None:
         ws = C.STATE.workspace
@@ -585,19 +807,52 @@ class RecapWindow(QMainWindow):
     # ---- an image opened (by any route) ------------------------------------------------------------
     def channel_layers(self):
         skip = {*PREVIEW_LAYERS, "recovered (DAPI + ICP8)"}
-        return [ly for ly in self.viewer.layers if ly.__class__.__name__ == "Image" and ly.name not in skip]
+        return [ly for ly in self.viewer.layers
+                if ly.__class__.__name__ == "Image" and ly.name not in skip and not _page_layer(ly.name)]  # fmt: skip
 
     def image_opened(self, sha: str) -> None:
         for layer in self.viewer.layers:
             if _is_mask(layer.name):
-                layer.contour = 1  # outlines, so the stains stay visible
+                layer.contour = self.view.width.value()  # outlines, so the stains stay visible
                 layer.mode = "pan_zoom"
         self.view.image_opened()
         self.count.image_opened(sha)
         self.outlines.image_opened(sha)
+        self.raw.image_opened(sha)
+        self.masks.image_opened(sha)
         self.fill_images()
         self._apply_tab()
         QTimer.singleShot(0, self.keep_on_screen)  # (after the new layers and labels have their sizes)
+
+    def _channels_changed(self, sha: str) -> None:
+        """The image's channels were saved differently: show its stains again under their new names."""
+        if sha == C.STATE.sha:
+            self.images.open_image(sha, keep_view=True)
+            if self.current_tab() == "settings":
+                self.guided.load(sha, force=True)
+
+    def page_window(self, kind: str):
+        """The Raw image or Masks view in a window of its own (it follows the open image)."""
+        from recap.gui.channelview import ChannelWindow, canvas_for
+
+        factory = canvas_for if getattr(self, "_qt_viewer", None) is not None else None  # (no OpenGL in tests)
+        w = ChannelWindow(kind, factory, self)
+        w.width_spin.setValue(self.view.width.value())
+        self.page_windows = [p for p in self.page_windows if p.isVisible()] + [w]
+        w.show()
+        return w
+
+    def set_outline_width(self, w: int) -> None:
+        """Every nucleus outline in the window (masks, preview, Raw image objects, Masks tab)."""
+        for layer in self.viewer.layers:
+            if layer.__class__.__name__ == "Labels" and layer.contour > 0:
+                layer.contour = w
+        self.raw.width = self.masks.width = w
+
+    def _layer_added(self, event) -> None:
+        layer = event.value
+        if layer.__class__.__name__ == "Labels" and layer.contour > 0:
+            layer.contour = self.view.width.value()
 
     def keep_on_screen(self) -> None:
         """A window that has grown past the screen (new content, a long name) is brought back inside it."""
@@ -611,30 +866,52 @@ class RecapWindow(QMainWindow):
             self.move(max(avail.x(), min(self.x(), avail.right() - self.width())),
                       max(avail.y(), min(self.y(), avail.bottom() - self.height())))  # fmt: skip
 
-    def confirm_leave(self, parent=None) -> bool:
-        """Before another image or workspace: unsaved counts, outline fixes or settings?"""
-        what = [w for w, on in (("a count", self.count.unsaved()), ("outline corrections", self.outlines.unsaved()))
-                if on]  # fmt: skip
-        if what and QMessageBox.question(
-            self, "recap", f"This image has unsaved {' and '.join(what)}. Discard them?"
-        ) != QMessageBox.StandardButton.Yes:  # fmt: skip
+    def unsaved_work(self, tabs=("count", "outlines", "settings")) -> list[tuple[str, str]]:
+        """(tab, what) for each tab in tabs with unsaved work."""
+        work = [
+            ("count", "a count", self.count.unsaved()),
+            ("outlines", "outline corrections", self.outlines.unsaved()),
+            ("settings", "settings", bool(self.settings.unsaved())),
+        ]
+        return [(tab, what) for tab, what, on in work if on and tab in tabs]
+
+    def confirm_leave(self, parent=None, tabs=("count", "outlines", "settings")) -> bool:
+        """Before another image, workspace or tab (tabs: whose work counts), or closing: unsaved
+        counts, outline corrections or settings? Save them, discard them (back to what was saved:
+        nothing of them stays behind) or stay. True: go on."""
+        work = self.unsaved_work(tabs)
+        if not work:
+            return True
+        what = " and ".join(w for _, w in work)
+        detail = ""
+        if any(t == "settings" for t, _ in work):
+            detail = " (" + ", ".join(k.split(".", 1)[1] for k in self.settings.unsaved()) + ")"
+        answer = C.ask_unsaved(parent or self, f"This image has unsaved {what}{detail}.")
+        if answer == "cancel":
             return False
-        return self.guided.confirm_leave(parent or self)
+        part = {"count": self.count, "outlines": self.outlines, "settings": self.settings}
+        for tab, _ in work:
+            if answer == "save":
+                if not part[tab].save():
+                    return False  # (not saved, e.g. no reason given: stay)
+            else:
+                part[tab].discard()
+        return True
 
     # ---- tabs --------------------------------------------------------------------------------------
     def current_tab(self) -> str:
         return TABS[self.tabs.currentIndex()]
 
     def _tab_changed(self, index: int) -> None:
-        if TABS[self._tab] == "settings" and index != self._tab and not self.guided.confirm_leave(self):
+        if index != self._tab and not self.confirm_leave(self, tabs=(TABS[self._tab],)):
             self.tabs.blockSignals(True)
             self.tabs.setCurrentIndex(self._tab)
             self.tabs.blockSignals(False)
             return
         self._tab = index
         if TABS[index] == "settings" and C.STATE.sha:
-            self.guided.load(C.STATE.sha)
-            self.guided.schedule()
+            self.settings.load(C.STATE.sha)
+            self.settings.schedule()
             QTimer.singleShot(0, self.fit_side_panel)
         self._apply_tab()
         QTimer.singleShot(0, self.keep_on_screen)
@@ -653,9 +930,15 @@ class RecapWindow(QMainWindow):
         """Only the current tab's layers are visible."""
         tab = self.current_tab()
         self.view.show_for(tab)
+        self.raw.show(tab == "raw")
+        self.masks.show(tab == "masks")
         for layer in self.viewer.layers:
             name = layer.name
-            if _is_mask(name):
+            if _page_layer(name):
+                continue  # (the page's own)
+            if layer in self.channel_layers():
+                layer.visible = tab not in PAGES and self.view.checked(name)
+            elif _is_mask(name):
                 layer.visible = tab in ("images", "outlines")
             elif name == COUNT_LAYER:
                 layer.visible = tab == "count"
@@ -666,12 +949,42 @@ class RecapWindow(QMainWindow):
             elif name.startswith("last count") or name == DRAW_LAYER:
                 layer.visible = name == DRAW_LAYER
         self.help.setText(HELP[tab])
+        self.legend.setText(self.legend_for(tab))
         self.drawing_tool_changed()
 
+    def legend_for(self, tab: str) -> str:
+        """What the colours on the image mean, in this tab."""
+        mask = next((ly for ly in self.viewer.layers if _is_mask(ly.name)), None)
+        if tab in ("images", "outlines") and mask is not None:
+            if not mask.metadata.get("classified"):
+                items = ["outlines: one colour per nucleus (VRC+ / VRC- unknown: check this image's settings)"]
+            else:
+                items = [swatch(VRC_POS, "VRC+ nucleus"), swatch(VRC_NEG, "VRC- nucleus"),
+                         swatch(NEW, "drawn or split since saved (called at the next run)")]  # fmt: skip
+            if self.view.extra_on.get("excluded nuclei"):
+                items.append(swatch(EXCLUDED, "excluded by the filters (filled)"))
+        elif tab == "count":
+            items = [swatch(COLOURS[0], "VRC- (click)", "point"), swatch(COLOURS[1], "VRC+ (Shift+click)", "point")]
+        elif tab == "settings":
+            items = [swatch(VRC_POS, "VRC+ (preview)"), swatch(VRC_NEG, "VRC- (preview)")]
+            if self.view.extra_on.get("preview: excluded"):
+                items.append(swatch(EXCLUDED, "excluded by the filters"))
+        elif tab == "raw":
+            items = [swatch(OBJECTS, "objects found by the threshold")]
+        elif tab == "masks":
+            items = [swatch(VRC_POS, "VRC+ nucleus"), swatch(VRC_NEG, "VRC- nucleus")]
+        else:
+            items = []
+        return "Legend:  " + "   ".join(items) if items else ""
+
     def drawing_tool_changed(self) -> None:
-        """Dragging pans the image, except while drawing or splitting outlines."""
+        """Dragging pans the image, except while drawing or splitting outlines; the lock stops
+        panning and zooming altogether (clicks still count and draw)."""
         if hasattr(self, "outlines"):
-            camera(self.viewer).mouse_pan = not (self.current_tab() == "outlines" and self.outlines.drags())
+            cam = camera(self.viewer)
+            locked = self.view.locked
+            cam.mouse_pan = not locked and not (self.current_tab() == "outlines" and self.outlines.drags())
+            cam.mouse_zoom = not locked
 
     def undo(self) -> None:
         {"count": self.count.undo, "outlines": self.outlines.undo}.get(self.current_tab(), lambda: None)()
@@ -702,8 +1015,8 @@ class RecapWindow(QMainWindow):
         if tab == "count":
             if not moved:
                 self.count.click(*start, shift=shift, right=right)
-        elif not right:
-            self.outlines.finish(start, path, moved)
+        elif not right or self.outlines.tool == "vrc":
+            self.outlines.finish(start, path, moved, ("Shift",) if shift else (), 2 if right else 1)
 
 
 # =============================================================================================

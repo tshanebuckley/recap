@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 NAME = "recap"
 MARKER = "X-Recap-Desktop-Icon"  # in .desktop files and Info.plist; Windows shortcuts are recorded only
 DESCRIPTION = "recap: Reconstruction of Cellular Architecture and Phenotypes"
+PUBLISHER = "Shane Buckley"  # shown by Windows: Settings > Apps, the installer's properties (packaging/)
 
 
 @dataclass
@@ -85,6 +86,13 @@ def _is_ours(p: Path) -> bool:
     except (OSError, plistlib.InvalidFileException):
         return False
     return False
+
+
+def recorded_icons(candidates: list[Path] | None = None) -> list[Path]:
+    """recap's icons that exist: those it recorded, plus marked recap icons among candidates."""
+    recorded = [Path(p) for p in load_settings().get("desktop_icons", [])]
+    found = dict.fromkeys(recorded + [c for c in candidates or [] if _is_ours(c)])
+    return [p for p in found if p.exists() or p.is_symlink()]
 
 
 def remove_icons(candidates: list[Path] | None = None) -> list[Path]:
@@ -278,5 +286,13 @@ def install_icon(platform: str | None = None) -> tuple[list[Path], list[Path]]:
     else:
         raise RecapError(f"Desktop icons are not supported on {platform}")
     _record(created)
+    launcher = os.environ.get("RECAP_LAUNCHER")
+    if platform == "win32" and launcher and Path(launcher).is_file():  # an installed copy: Settings > Apps
+        from recap.uninstall import register_apps_entry
+
+        try:
+            register_apps_entry(Path(launcher), icon_file(".ico"), _version())
+        except OSError as e:
+            log.warning("Could not add recap to Settings > Apps: %s", e)
     log.info("desktop icon: removed %s, created %s", removed, created)
     return removed, created

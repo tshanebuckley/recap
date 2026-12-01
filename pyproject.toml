@@ -22,13 +22,26 @@ dependencies = [
     "scikit-image>=0.25",
     "tifffile>=2024.8",
     "imagecodecs>=2024.6",
-    "pyyaml>=6",
+    "pyyaml>=6.0.2",
     "pydantic>=2.6",
     "sqlmodel>=0.0.50,<0.0.51",
     "alembic>=1.13,<2",
     "ruamel.yaml>=0.18,<0.19",
     "typer>=0.12",
     "matplotlib>=3.8",
+    "structlog>=25",
+    "logfire>=5,<6",
+    "packaging>=24",
+    "dulwich>=1.2,<2",
+    "httpx>=0.28",
+    "keyring>=25",
+    "msal>=1.31",
+    # Pydantic AI's extras (pydantic-ai-slim[anthropic,openai], pydantic-ai-harness[skills]) written
+    # out as packages: pixi takes these from conda-forge, whose packages have no extras.
+    "pydantic-ai-slim>=2.77,<3",
+    "anthropic>=1.15,<3",
+    "openai>=3.50,<4",
+    "pydantic-ai-harness>=0.77,<0.78",
 ]
 
 [project.optional-dependencies]
@@ -36,6 +49,7 @@ stardist = ["stardist>=0.9", "tensorflow>=2.15"]
 cellpose = ["cellpose>=4.2,<5"]
 gui = ["napari[pyqt6]>=0.10,<0.11"]  # recap gui (desktop app)
 test = ["pytest>=8"]
+gemini = ["pydantic-ai-slim[google]>=2.77,<3"]  # assistant: Google Gemini
 
 [project.scripts]
 recap = "recap.cli:app"

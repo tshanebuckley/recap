@@ -68,7 +68,13 @@ def set_values(path: Path, values: dict[str, Any]) -> None:
         section, name = key.split(".", 1)
         if data.get(section) is None:
             data[section] = CommentedMap()
-        data[section][name] = _plain(value)
+        if section == "modules":  # modules.<module>.<option>
+            module, name = name.split(".", 1)
+            if data[section].get(module) is None:
+                data[section][module] = CommentedMap()
+            data[section][module][name] = _plain(value)
+        else:
+            data[section][name] = _plain(value)
     _place_last(data)
     _write(path, y, data)
 
@@ -87,7 +93,12 @@ def set_entry(path: Path, section: str, name: str, info: dict[str, Any], values:
         for k, v in info.items():
             entry[k] = v
         for sec, vals in values.items():
-            entry[sec] = CommentedMap((k, _plain(v)) for k, v in vals.items())
+            if sec == "modules":
+                entry[sec] = CommentedMap(
+                    (m, CommentedMap((k, _plain(v)) for k, v in opts.items())) for m, opts in vals.items()
+                )
+            else:
+                entry[sec] = CommentedMap((k, _plain(v)) for k, v in vals.items())
         data[section][name] = entry
     elif data.get(section) and name in data[section]:
         del data[section][name]
@@ -118,8 +129,12 @@ def remove_keys(path: Path, keys: list[str], sections: tuple[str, ...] = ()) -> 
     gone = []
     for key in keys:
         section, name = key.split(".", 1)
-        if isinstance(data.get(section), dict) and name in data[section]:
-            del data[section][name]
+        where = data.get(section)
+        if section == "modules" and "." in name:  # modules.<module>.<option>
+            module, name = name.split(".", 1)
+            where = where.get(module) if isinstance(where, dict) else None
+        if isinstance(where, dict) and name in where:
+            del where[name]
             gone.append(key)
     for section in sections:
         if section in data:

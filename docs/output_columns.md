@@ -11,6 +11,14 @@ Where the files are (in a workspace; see the README's *Workspaces*): per image i
 `--out` says. A comparison run (`recap run --settings`) writes all of its files into
 `processed/comparisons/<name>/`.
 
+Counting methods (see [modules.md](modules.md)): recap's own (`hsv1-nuclei`) writes the per-image
+files above into the image's folder; another method writes them into the image's
+`methods/<method>/` folder (`:` in a method's name becomes `+`), with the columns its module gives.
+Its runs' summaries are in `processed/runs/<date>/` like recap's, with `counting_method` saying
+which method made them. A module's analyses write `<analysis>.json` (and `<analysis>.csv` if it
+returns a table) into the image's `modules/<module>/<corrected or method>/`; those columns are the
+module's own.
+
 Conventions
 
 - **infected = VRC+**: a nucleus with detectable viral replication compartments (ICP8 above
@@ -94,6 +102,8 @@ One row per image. Written by `recap run`.
 | column | meaning |
 |---|---|
 | `image` | Image path as given in the settings. |
+| `counting_method` | The method that counted it: `hsv1-nuclei` (recap's own) or a module's pipeline (`module` or `module:pipeline`). |
+| `manual_counts` | How many manual counts the image had when it was run (by anyone; 0: none). |
 | `n_nuclei` | Counted nuclei. |
 | `n_infected` | VRC+ nuclei. |
 | `n_uninfected` | VRC− nuclei. |
@@ -114,10 +124,10 @@ One row per image. Written by `recap run`.
 | `saturated_dapi_fraction` | Fraction of DAPI pixels at the channel's ceiling (255, 4095 or 65535); 0 if the channel never reaches one. |
 | `saturated_vrc_fraction` | Same for VRC. |
 | `vrc_background` | Median normalised VRC outside nuclei. |
+| `median_edge_sharpness` | Median `focus_edge` over all nuclei (kept and excluded); compared across the batch for `blurry_vs_batch`. |
 | `settings` | Where the image's settings came from: `workspace` (its recap.yaml), plus `batch:<name>` and `image` for each level that changed something; `settings file` only when `run_batch` is called from Python without a workspace. |
 | `overridden` | Settings changed for this image's batch or for the image itself (`;`-separated); empty if none. |
 | `settings_reason` | Why the image has its own settings (required when they are saved). |
-| `median_edge_sharpness` | Median `focus_edge` over all nuclei (kept and excluded); compared across the batch for `blurry_vs_batch`. |
 
 ## `manual_counts*.csv`
 
@@ -192,7 +202,7 @@ Program vs manual for each spot-checked image. Point-based columns need clicked 
 | column | meaning |
 |---|---|
 | `image` | Image file name. |
-| `method` | Run name (`--name`). |
+| `method` | Run name (`--name`); for a workspace, `recap` and, when its runs used several counting methods, `recap: <method>` for each. |
 | `n_nuclei` | As in `image_summary`. |
 | `n_infected` | As in `image_summary`. |
 | `pct_infected` | As in `image_summary`. |

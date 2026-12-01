@@ -260,6 +260,11 @@ class PipelineConfig(StrictModel):
     qc: QCConfig = Field(default_factory=QCConfig)
     validation: ValidationConfig = Field(default_factory=ValidationConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+    modules: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Settings of counting methods from modules other than recap's own, by module: "
+        "{module: {option: value}} (and `model:`, the trained version in use). Each module checks its own.",
+    )
     interactive: InteractiveConfig | None = Field(None, exclude=True)  # removed in 4.0; see deprecation_notes
 
     @model_validator(mode="after")
@@ -376,6 +381,12 @@ output:
   directory: results
   save_labels: true
   save_qc: true
+
+# Settings of counting methods from other modules (recap modules list), by module, e.g.
+#   modules:
+#     otsu-count: {min_area: 60}
+# A staining batch or an image can change them too, like the sections above.
+modules: {}
 """
 
 

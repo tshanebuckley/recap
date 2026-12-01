@@ -107,6 +107,21 @@ class Asker(QObject):
         return self("decide", text)
 
 
+# ---- unsaved work ---------------------------------------------------------------------------------
+def ask_unsaved(parent, what: str) -> str:
+    """Before leaving unsaved work: "save", "discard" (back to the saved state) or "cancel" (stay)."""
+    b = QMessageBox.StandardButton
+    answer = QMessageBox.question(
+        parent, "recap: unsaved changes", f"{what}\n\nSave them, discard them (back to what was saved), or stay?",
+        b.Save | b.Discard | b.Cancel, b.Save,
+    )  # fmt: skip
+    if answer == b.Save:
+        return "save"
+    if answer in (b.Discard, b.Yes):  # (Yes: older callers and tests)
+        return "discard"
+    return "cancel"
+
+
 # ---- tables ---------------------------------------------------------------------------------------
 def table(columns: list[str], multi: bool = False) -> QTableWidget:
     t = QTableWidget(0, len(columns))

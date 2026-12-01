@@ -1,11 +1,20 @@
 [workspace]
 name = "recap"
-version = "5.3.5"
+version = "5.6.0"
 description = "recap (Reconstruction of Cellular Architecture and Phenotypes): nuclear segmentation and HSV-1 infection scoring (DAPI + ICP8)"
 channels = ["conda-forge"]
 # linux-64 also covers WSL2 on Intel/AMD Windows PCs. osx-arm64 is Apple silicon; Intel Macs are
 # not supported (no TensorFlow 2.21 build for them). win-64 is native Windows 10/11.
 platforms = ["linux-64", "osx-arm64", "win-64"]
+
+# The oldest macOS the Mac environment is solved for. pixi assumes 13.0 otherwise, and current
+# conda-forge builds recap needs (libpq and krb5, via Qt and llama.cpp's libcurl) require 13.3, so
+# the Mac environment would not solve at all. With 13.3 it gets Qt 6.8 (LTS); 14.0 would allow
+# Qt 6.12. pixi.lock then names the platform osx-arm64-macos-13-3. pixi 0.84 and 0.85 call this
+# table deprecated in favour of a `macos` key on the platform, but spell that key differently
+# (`platform` / `subdir`), and this table works in both.
+[system-requirements]
+macos = "13.3"
 
 # ---------------------------------------------------------------- shared by every environment
 [dependencies]
@@ -16,7 +25,7 @@ pandas = ">=2.2"
 scikit-image = ">=0.25"
 tifffile = ">=2024.8"
 imagecodecs = ">=2024.6"     # LZW-compressed TIFFs (microscope exports)
-pyyaml = ">=6"
+pyyaml = ">=6.0.2"
 pydantic = ">=2.6"
 sqlmodel = ">=0.0.50,<0.0.51"   # workspace database; pre-1.0 releases can break: upgrade on purpose
 alembic = ">=1.13,<2"           # database migrations (src/recap/migrations)
@@ -25,6 +34,18 @@ matplotlib = ">=3.8"
 pytest = ">=8"
 ruff = ">=0.6"
 "ruamel.yaml" = ">=0.18,<0.19"   # edits recap.yaml keeping its comments
+structlog = ">=25"               # logs: structured, readable in the terminal (src/recap/logs.py)
+logfire = ">=5,<6"               # logs and timings as OpenTelemetry; sent only to a server you name (OTEL_EXPORTER_OTLP_ENDPOINT)
+packaging = ">=24"               # versions of recap and of modules
+dulwich = ">=1.2,<2"             # modules: version control (git, pure Python: no git install needed)
+httpx = ">=0.28"                 # modules: GitHub; assistant: Microsoft 365 Copilot
+keyring = ">=25"                 # sign-ins and API keys in the system's password store
+msal = ">=1.31"                  # assistant: Microsoft sign-in (Copilot, Azure OpenAI / Foundry)
+pydantic-ai-slim = ">=2.77,<3"   # assistant: the AI harness (Claude, OpenAI, Azure, Ollama, ...)
+anthropic = ">=1.15,<3"          # assistant: Claude (what pydantic-ai-slim[anthropic] needs)
+openai = ">=3.50,<4"             # assistant: OpenAI, Azure OpenAI / Foundry, Ollama (pydantic-ai-slim[openai])
+pydantic-ai-harness = ">=0.77,<0.78"   # assistant: skill files (pre-1.0: upgrade on purpose)
+"llama.cpp" = { version = ">=10000", build = "cpu*" }   # assistant: llama-server, runs the built-in model (src/recap/ai/local.py)
 
 # recap itself, installed in editable mode: the `recap` command is on PATH in every
 # environment, and code changes take effect without reinstalling.

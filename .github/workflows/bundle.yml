@@ -4,6 +4,12 @@ name: Offline bundles
 # that system as a test, and on a version tag (v4.3.0, v4.3.0-rc.1, ...) attaches it to the GitHub Release.
 # Bundles are about 1.4 GiB each: under the 2 GiB limit per release file, but far over the free
 # plan's 500 MB of Actions artifact storage, so they are kept as run artifacts only on request.
+# Each bundle's test also runs `recap ai model check`: llama-server must run on that system.
+#
+# The assistant's built-in model (3 GB, the same for every system) is too large for one release
+# file, so the ai-model job attaches it as two parts; the installers install them when they are
+# next to the bundle. That job also runs the real model once (`recap ai model check`: it must
+# start and answer by calling one of recap's tools).
 
 on:
   push:
@@ -16,6 +22,45 @@ on:
         default: false
 
 jobs:
+  ai-model:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to attach files to the release
+    env:
+      RECAP_AI_MODELS: /home/runner/recap-ai-models
+    steps:
+      - name: Make room (the environment, the model and its parts need about 12 GB)
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup && df -h /
+
+      - uses: actions/checkout@v7
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.84.2
+          environments: default
+          locked: false # set to true once pixi.lock is committed
+          cache: false
+
+      - name: The model, downloaded once (cached by its SHA-256)
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/recap-ai-models
+          key: recap-ai-model-13c16f426047e2de38cd075bdade4a7bcbc8c774384876f677740cda65f8a983
+
+      - name: Install it (SHA-256 checked) and run it for real
+        run: |
+          if pixi run recap ai model status | grep '^file: /' >/dev/null; then echo "model from the cache"
+          else pixi run recap ai model install; fi
+          pixi run recap ai model check
+
+      - name: Split it into release parts (under 2 GiB each)
+        run: pixi run bundle ai-model "$RECAP_AI_MODELS/Qwen_Qwen3.5-4B-Q4_K_M.gguf" && ls -l dist
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*.gguf.part*
+
   bundle:
     strategy:
       fail-fast: false
@@ -48,7 +93,12 @@ jobs:
           cd "$RUNNER_TEMP" && unzip -q "$GITHUB_WORKSPACE"/dist/recap-*-${{ matrix.platform }}.zip
           ./recap-*-${{ matrix.platform }}/install.sh "$RUNNER_TEMP/recap"
           "$RUNNER_TEMP/recap/recap" --version
+          "$RUNNER_TEMP/recap/recap" ai model check  # llama-server runs here (no model in this test)
           mkdir ws && "$RUNNER_TEMP/recap/recap" init ws && "$RUNNER_TEMP/recap/recap" status ws
+          "$RUNNER_TEMP/recap/recap" uninstall --yes
+          for i in $(seq 30); do [ -e "$RUNNER_TEMP/recap" ] || break; sleep 2; done
+          if [ -e "$RUNNER_TEMP/recap" ]; then echo "uninstall left $RUNNER_TEMP/recap"; exit 1; fi
+          test -d ws  # (a workspace is never touched)
 
       - name: Install it and run recap (Windows)
         if: runner.os == 'Windows'
@@ -59,12 +109,20 @@ jobs:
           $zip = Get-ChildItem dist -Filter "recap-*-win-64.zip" | Select-Object -First 1
           Expand-Archive $zip.FullName -DestinationPath $env:RUNNER_TEMP
           $dir = Get-ChildItem $env:RUNNER_TEMP -Directory -Filter "recap-*-win-64" | Select-Object -First 1
+          $exe = Get-Item (Join-Path $dir.FullName "Install recap.exe")
+          if ($exe.VersionInfo.CompanyName -ne "Shane Buckley") { throw "installer publisher: $($exe.VersionInfo.CompanyName)" }
           & (Join-Path $dir.FullName "install.ps1") "$env:RUNNER_TEMP\recap"
           & "$env:RUNNER_TEMP\recap\recap.bat" --version
+          & "$env:RUNNER_TEMP\recap\recap.bat" ai model check  # llama-server runs here (no model in this test)
+          if ($LASTEXITCODE -ne 0) { throw "llama-server does not run on Windows" }
           New-Item -ItemType Directory ws | Out-Null
           & "$env:RUNNER_TEMP\recap\recap.bat" init ws
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\recap\recap.bat" status ws
+          & "$env:RUNNER_TEMP\recap\recap.bat" uninstall --yes
+          foreach ($i in 1..30) { if (-not (Test-Path "$env:RUNNER_TEMP\recap")) { break }; Start-Sleep 2 }
+          if (Test-Path "$env:RUNNER_TEMP\recap") { throw "uninstall left $env:RUNNER_TEMP\recap" }
+          if (-not (Test-Path ws)) { throw "the workspace was removed" }
 
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/v')

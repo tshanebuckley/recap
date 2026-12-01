@@ -8,6 +8,10 @@ Image (DAPI, VRC), 200 x 300 px:
 Expected: 4 nuclei, 1 VRC+.
 """
 
+import os
+
+os.environ["RECAP_LOG_FILE"] = "0"  # no log file in the user settings folder during tests
+
 import sys
 from pathlib import Path
 
@@ -47,6 +51,10 @@ def make_synthetic(seed: int = 0) -> np.ndarray:
 def _own_user_settings(tmp_path, monkeypatch):
     """Every test gets its own recap user settings (Fiji, counter name, recent workspaces)."""
     monkeypatch.setenv("RECAP_CONFIG_DIR", str(tmp_path / "user-settings"))
+    monkeypatch.setenv("RECAP_MODULE_CACHE", str(tmp_path / "module-cache"))
+    monkeypatch.setenv("RECAP_SECRETS_FILE", str(tmp_path / "user-settings" / "secrets.json"))
+    monkeypatch.setenv("RECAP_AI_MODELS", str(tmp_path / "ai-models"))  # (never the real 3 GB model)
+    monkeypatch.delenv("RECAP_AI_MODEL", raising=False)
 
 
 @pytest.fixture

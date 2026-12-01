@@ -24,9 +24,11 @@ the **Workspace** list remembers recent ones.
 1. **Workspace**: the open workspace (the list remembers recent ones), **Open...**, **New...**.
 2. **Filter**: all images, or only those out of date or not run, not counted by hand, without a
    corrected mask, or ignored.
-3. **The table**: one row per image: its batch, recap's count (VRC+ in brackets), its *state*,
-   manual counts and who made them, corrected masks, own settings, QC flags. Double-click a row
-   to open the image; Ctrl/Shift-click to select several.
+3. **The table**: one row per image: its batch, the count of the active counting method (recap's
+   own unless you chose another: top bar > Method, US-47; VRC+ in brackets), its *state* for that
+   method, the latest manual count and who made the counts, how many manual counts it has,
+   corrected masks, own settings, QC flags. Double-click a row
+   to open the image; Ctrl/Shift-click to select several; right-click for the row's menu (below).
 4. **Run selected**, **Run out-of-date**, **Run all** (US-07).
 5. **Open image**, **Set batch...** (US-06), **Summary** (US-12).
 6. **More**: add images, batches, ignore or stop ignoring, import counts, the report, Fiji
@@ -35,11 +37,21 @@ the **Workspace** list remembers recent ones.
 7. **The banner**: the open image's results are out of date (here its own settings changed after
    the run); **Run this image** brings it up to date.
 
+**Right-click** a row (or one of several selected rows) for what can be done with those images:
+
+![The table's right-click menu](../images/table_menu.png)
+
+**Open**, **Run**, **Set batch...** (US-06), **Set channels...** (US-33), **Ignore** or **Stop
+ignoring** (US-30), **Summary** (US-12), **Count in Fiji** (US-09), **Show image file in its
+folder** and **Open output folder** (in your file manager), **Copy path(s)** and **Delete...**
+(US-34). With several rows selected the menu says how many images it acts on; Open, Summary and
+the one-image actions are greyed out.
+
 **Choosing the settings to start from:** copy a settings file that already worked on similar
 images (for the day-79 organoids: `examples/recap.yaml`). Starting from defaults means checking
-the channel numbers yourself: the Settings tab (US-13) shows the result immediately, or open
-Images > More > **Edit settings file (recap.yaml)**. Channel numbers start at 0; for RGB exports red = 0,
-green = 1, blue = 2.
+the channel numbers yourself: right-click > **Set channels...** shows every channel (US-33), and
+the Settings tab (US-13) shows the result immediately. Channel numbers start at 0; for RGB
+exports red = 0, green = 1, blue = 2.
 
 **Watch out for:**
 - One folder = one workspace = one recap.yaml. Do not keep several settings files for the same
@@ -97,7 +109,36 @@ skips them, and stopping ignoring brings them back with their history.
 
 **Watch out for:** ignoring is for images that should not be analysed at all (wrong stain, test
 exports, duplicates). An image that is valid but weakly stained gets its own settings instead
-(US-15).
+(US-15). To take an image out for good, delete it (US-34).
+
+## US-34 Delete images from the workspace
+
+*As a lab member, I delete images that do not belong in the workspace, and can still recover them
+if I deleted the wrong one.*
+
+| In the app | In a terminal |
+|---|---|
+| Select the images in the table; right-click > **Delete...**; **Delete** | `recap delete raw/unbatched/day79_03.tif` (asks first; `--yes` does not) |
+
+The confirmation lists the images and, in bold, any that have manual counts or corrected masks,
+since those are work that would be lost. Nothing is erased: each image's raw file and its whole
+folder under `processed/` (outputs, corrected masks, earlier runs) move to
+`recap-data/deleted/<date_time>/`, keeping their paths below it, with `deleted.json` recording each
+image's batch, own settings, manual counts (with the clicked points), masks and results. Then the
+image leaves the table, the database and `recap.yaml`; the move is listed in
+`recap-data/moves.csv`. If the open image is deleted, the window is left with no image.
+
+**Done when:** the images are gone from the table and from `raw/` and `processed/`, and are in
+`recap-data/deleted/` with `deleted.json`.
+
+**Watch out for:**
+- To get an image back, move its file from `recap-data/deleted/<date_time>/raw/...` into the
+  workspace folder and **Rescan folder**; it comes back as a new image, *not run*. Its counts and
+  masks are in `deleted.json` and the folder next to it (re-import a count with
+  `recap import-counts`). Delete the `deleted/` folder yourself when you are sure, to free the
+  space.
+- Delete is for images that should never have been in the workspace. To leave an image out but
+  keep everything where it is, ignore it (US-30).
 
 ## US-31 Find an image and everything made from it, by batch
 
@@ -158,3 +199,37 @@ no batch.
 images of one day. Settings fixed per batch (especially the ICP8 range, from an infected
 control of that batch) keep counts comparable within a batch, and let the model later be trained
 on every batch with settings that suit it.
+
+## US-33 Tell recap which channel holds which stain, per image or batch
+
+*As a lab member, I tell recap that some images have DAPI and ICP8 in other channels than the
+rest (another microscope, another export), so they are counted right.*
+
+| In the app | In a terminal |
+|---|---|
+| Right-click the image(s) > **Set channels...**; pick the channel of each stain; *These images only*, *Their staining batch(es)* or *Every image*; a reason for single images; **OK** | `recap settings set input.dapi_channel=2 input.vrc_channel=1 --image raw/unbatched/day79_07.tif --reason "exported from the Zeiss"` (or `--batch NAME`, or neither for every image) |
+| or: the **Settings** tab, step *0. Channels* (US-13), with the live preview | `recap settings show raw/unbatched/day79_07.tif` shows the channels in use and where they come from |
+
+![Set channels: every channel of the image, and which stain is in which](../images/channels_dialog.png)
+
+1. **Every channel of the first selected image**, each scaled to its own range, so DAPI (many
+   evenly stained nuclei) and ICP8 (bright speckled compartments in some nuclei) can be told apart.
+2. **Which channel is DAPI, ICP8 and the marker** (the marker is optional: *none*). Two stains
+   on one channel are refused.
+3. **Where to save it**: the selected images only, their staining batch(es) (only when every
+   selected image is in a batch), or every image of the workspace (`recap.yaml`).
+4. **Why**, required for single images (kept in `recap.yaml` next to the setting).
+
+The channels are settings like any other: they follow the levels (workspace → batch → image), so
+a batch or an image only stores what differs from the level above. Images whose channels change
+become *out of date*; **Run out-of-date** counts them again. The Show bar's names (*DAPI (ch 2)*)
+change at once.
+
+**Done when:** the image's stains show under the right names, and after a run its count is in
+line with similar images.
+
+**Watch out for:**
+- An image with fewer channels than the settings name (for example a two-channel export when the
+  marker is channel 2) cannot run: the message names the image, its channels and how to fix it.
+- Channels saved for every image (*Every image*) are overridden by a batch's or an image's own;
+  the dialog says which images still choose other channels.

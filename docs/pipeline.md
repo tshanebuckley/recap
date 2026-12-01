@@ -10,6 +10,13 @@ specific to HSV-1 and the one most likely to need attention for each staining ba
 The same code runs everywhere: `recap run`, the app's **Run** buttons, the **Settings** tab's
 live preview, tuning and the spot check all call `recap.pipeline`.
 
+This pipeline is the built-in module **hsv1-nuclei** (`src/recap/modules/builtin/hsv1-nuclei/`,
+which calls `recap.pipeline`): recap's own counting method. Modules can add other methods
+([modules](modules.md#a-pipeline-a-counting-method)); an image can be counted by several, each
+keeping its own results, and `recap run --method NAME` chooses one (default: the active method).
+The lock file in each run folder, and `method_module` in its run log, record which method and
+version counted the images. `recap run --jobs N` counts N images at once in worker processes.
+
 ```mermaid
 flowchart TD
     L["0. Load<br/>channels, blank excluded regions"] --> R["1. Recovery<br/>combined = max(DAPI, w × ICP8)"]
@@ -41,7 +48,10 @@ batch's, then its own, the most specific winning
 - Reads the TIFF. A Fiji hyperstack (Z, C, Y, X) is reduced to one plane by a **maximum
   projection** over Z; an RGB export (Y, X, C) is turned into channels.
 - Picks the channels named in `input:` (`dapi_channel`, `vrc_channel` = ICP8, optional
-  `neuron_channel`).
+  `neuron_channel`), after the batch's and the image's own settings: images exported differently
+  can have their own channels ([US-33](guide/02-workspace.md#us-33-tell-recap-which-channel-holds-which-stain-per-image-or-batch)).
+  An image with fewer channels than these stops with a message naming the fix
+  (`pipeline.check_channels`).
 - Sets every `input.exclude_regions` box to 0 in all channels: burned-in timestamps and scale
   bars are not nuclei. Nuclei touching these boxes are treated like nuclei at the image edge
   (step 5).
@@ -146,6 +156,11 @@ batch.*
 - Then compare the magenta (VRC+) and cyan (VRC−) outlines of the preview with what you see: a
   missed or broken infected nucleus usually means the weight is too low or the range minimum
   too high.
+- To try other combinations, the **Raw image** tab merges any channels the same way (each
+  scaled 0 to 1, one weighted, the brightest kept) and thresholds the result with Otsu's method
+  and watershed ([US-35](guide/03-first-pass.md#us-35-look-at-every-channel-and-try-a-simple-threshold);
+  `recap threshold IMG -c 2 -c 1 --weight-channel 1 --weight 1.3` in a terminal). Its ICP8 is
+  scaled by its own percentiles, not `vrc_range`, so it is a guide, not the exact combined image.
 - After a run, the `high_vrc_background` flag (median scaled ICP8 outside nuclei above
   `qc.vrc_background_max`) usually means the range minimum is too low for that image.
 
@@ -264,5 +279,7 @@ and older runs zipped in `previous_runs/<date>.zip`. For the run as a whole, in
 | 4, 6 | `measure.measure_nuclei`, `measure.object_features` |
 | 5 | `filters.apply_filters` |
 | 7 | `qc.image_qc`, `qc.batch_qc`, `qc.count_range` |
-| 8 | `pipeline.run_batch`, `runner` |
-| Live preview | `gui.preview` (`recovered()` = step 1 only) |
+| 8 | `pipeline.run_batch` (`--jobs`: `pipeline._counted`, one process per image), `runner` |
+| Which method counts | `pipeline.count_image`, `pipeline.use_pipeline` (set by `runner.run_workspace` from `ModuleManager.method()`; `--method` picks another) |
+| Mask and table of an image | `corrected.mask_and_table` (the corrected mask, else the method's latest run) |
+| Live preview | `gui.preview` (`recovered()` = step 1 only); a module's method: `ModuleManager.preview`, `gui.method_settings` |

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -43,27 +42,31 @@ def package_versions(names: list[str]) -> dict[str, str | None]:
 
 
 def close_logging() -> None:
-    """Detach and close the handlers added by setup_logging (closes the run log file)."""
+    """Detach and close the run log file added by setup_logging (recap.logs' handlers stay)."""
     root = logging.getLogger("recap")
     for h in list(root.handlers):
-        root.removeHandler(h)
-        h.close()
+        if not getattr(h, "_recap", False):
+            root.removeHandler(h)
+            h.close()
 
 
 def setup_logging(out_dir: Path, stamp: str, console: bool = True) -> Path:
-    """Send the "recap" logger (all recap modules) to run_<stamp>.log and, optionally, stderr."""
+    """Send the "recap" logger (all recap modules) to run_<stamp>.log; with console, make sure
+    messages also reach the terminal (recap.logs, at INFO unless already set up)."""
+    from recap import logs
+
     out_dir.mkdir(parents=True, exist_ok=True)
     log_file = out_dir / f"run_{stamp}.log"
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
-    root = logging.getLogger("recap")
     close_logging()
-    root.setLevel(logging.INFO)
-    handlers = [logging.FileHandler(log_file, encoding="utf-8")] + (
-        [logging.StreamHandler(sys.stderr)] if console else []
-    )
-    for h in handlers:
-        h.setFormatter(fmt)
-        root.addHandler(h)
+    if console and not logs.is_configured():
+        logs.configure("INFO", "run", file=False)
+    root = logging.getLogger("recap")
+    root.setLevel(logging.DEBUG)
+    h = logging.FileHandler(log_file, encoding="utf-8")
+    h.setLevel(logging.INFO)
+    h.setFormatter(fmt)
+    root.addHandler(h)
     return log_file
 
 

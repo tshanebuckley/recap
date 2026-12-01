@@ -1,6 +1,8 @@
-"""Tuning and Training panels: work on the open workspace's corrected masks.
+"""Tuning and Training panels: tuning works on the open workspace's manual counts, training on
+its corrected masks.
 
-Tuning finds better settings (recap.tune) and applies them to the workspace or a batch, as
+Tuning finds better settings for the unsupervised steps (recap.tune), scored against the manual
+counts, and applies them to the workspace or a batch, as
 `recap tune --apply-to`. Training makes model versions (recap.train) and chooses the one the
 workspace uses, as `recap models use`; it exports and imports StarDist versions, as
 `recap models export|import` (recap.transfer).
@@ -59,9 +61,16 @@ class _JobPanel(QWidget):
         C.STATE.on_workspace.append(self.workspace_changed)
         self.workspace_changed(C.STATE.workspace)
 
+    uses = "masks"  # what the job learns from: "masks" (training) or "counts" (tuning)
+
     def workspace_changed(self, ws) -> None:
         if ws is None:
             self.where.setText("Open a workspace in the Images tab.")
+            return
+        if self.uses == "counts":
+            n = sum(1 for r in ws.status() if r["manual_counts"] and r["state"] != "ignored")
+            self.where.setText(f"Workspace {ws.root.name}: {n} image(s) counted by hand (Count tab, Count in Fiji "
+                               "or Import counts). Count at least 3, from different batches.")  # fmt: skip
             return
         masks = len(ws.reference_masks())
         self.where.setText(f"Workspace {ws.root.name}: {masks} image(s) with a corrected mask "
@@ -83,16 +92,39 @@ class _JobPanel(QWidget):
         self.log.append(f"Error: {e}")
 
 
+def _module_prefix(key: str) -> str:
+    """'otsu-plus.' for modules.otsu-plus.min_area (shown as min_area)."""
+    parts = key.split(".")
+    return parts[1] + "." if parts[0] == "modules" and len(parts) > 2 else ""
+
+
+def active_method(ws):
+    """The workspace's active counting method (modules.manager.Method), or None."""
+    from recap.modules.manager import ModuleManager
+
+    try:
+        return ModuleManager(ws.root).method() if ws is not None else None
+    except RecapError:
+        return None
+
+
 class TuningPanel(_JobPanel):
+    uses = "counts"
+
     def __init__(self, napari_viewer):
-        super().__init__(napari_viewer, "Tuning: try settings and score them against the corrected masks")
+        super().__init__(
+            napari_viewer,
+            "Tuning: try settings for recap's first masks (recovery, segmentation thresholds, filters, "
+            "infection call) and keep those whose counts come closest to your manual counts. "
+            "Training (next tab) is the later step, from corrected masks.",
+        )
         self.trials = QSpinBox()
         self.trials.setRange(1, 500)
         self.trials.setValue(30)
         self.form.addRow("Trials", self.trials)
         self.run_btn.setText("Run tuning")
         self.run_btn.clicked.connect(self.run)
-        self.results = C.table(["F1", "precision", "recall", "count error", "settings"])
+        self.results = C.table(["nuclei off by", "recap counts", "% VRC+ off by", "settings"])
         self.lay.addWidget(self.results)
         row = QHBoxLayout()
         row.addWidget(QLabel("Use the best settings for:"))
@@ -104,6 +136,7 @@ class TuningPanel(_JobPanel):
         row.addWidget(self.apply_btn)
         self.lay.addLayout(row)
         self.best = None
+        self.workspace_changed(C.STATE.workspace)  # (the list of targets exists only now)
 
     def workspace_changed(self, ws) -> None:
         super().workspace_changed(ws)
@@ -119,10 +152,10 @@ class TuningPanel(_JobPanel):
             return
         from recap.tune import tune
 
-        n, b = self.trials.value(), self.bridge
+        n, b, method = self.trials.value(), self.bridge, ws.active_method()
         self.busy(True)
-        self.log.append(f"Tuning {ws.root.name}: {n} trials...")
-        job = lambda: tune(ws, n, progress=lambda i, k, r: b.progress.emit(i, k))  # noqa: E731
+        self.log.append(f"Tuning {method} on {ws.root.name}: {n} trials...")
+        job = lambda: tune(ws, n, progress=lambda i, k, r: b.progress.emit(i, k), method=method)  # noqa: E731
         C.run_in_background(job, self.done, self.failed)
 
     def done(self, res) -> None:
@@ -130,10 +163,16 @@ class TuningPanel(_JobPanel):
         self.best = res
         df = res.trials.head(15)
         params = [c for c in df.columns if "." in c]
-        C.fill(self.results, [[r["f1"], r["precision"], r["recall"], f"{r['count_error']:.1%}",
-                               ", ".join(f"{p.split('.', 1)[1]}={r[p]}" for p in params)]
+        C.fill(self.results, [[f"{r['count_error']:.1%}", f"{r['count_bias']:+.1%}",
+                               "-" if r["vrc_error"] != r["vrc_error"] or r["vrc_error"] is None
+                               else f"{r['vrc_error']:.1f} pts",
+                               ", ".join(f"{p.split('.', 1)[1].removeprefix(_module_prefix(p))}={r[p]}"
+                                         for p in params)]
                               for r in df.to_dict("records")])  # fmt: skip
-        self.log.append(f"Your settings F1 {res.baseline['f1']:.3f}; best {res.best_scores['f1']:.3f}.")
+        from recap.tune import describe
+
+        self.log.append(f"On {len(res.references)} counted image(s). Your settings: {describe(res.baseline)}. "
+                        f"Best found: {describe(res.best_scores)}.")  # fmt: skip
         self.workspace_changed(C.STATE.workspace)  # batches may have changed meanwhile
         self.apply_btn.setEnabled(True)
 
@@ -156,6 +195,8 @@ class TrainingPanel(_JobPanel):
         self.method = QComboBox()
         self.method.addItems(["stardist", "cellpose"])
         self.method.currentIndexChanged.connect(self.show_versions)
+        self.for_method = None  # (the counting method the model list is for)
+        C.STATE.on_changed.append(self.show_versions)  # (another counting method chosen)
         self.start = QLineEdit()
         self.start.setPlaceholderText("the model in use (or v1, v2, ...)")
         self.epochs = QSpinBox()
@@ -221,7 +262,7 @@ class TrainingPanel(_JobPanel):
         if ws is None or v is None:
             return
         if self.method.currentText() != "stardist":
-            return self.log.append("Exporting is for StarDist versions.")
+            return self.log.append("Exporting is for StarDist versions (a module's model: copy its folder).")
         path, _ = QFileDialog.getSaveFileName(self, "Export model version", f"{ws.root.name}_stardist_v{v}.zip",
                                               "Zip files (*.zip)")  # fmt: skip
         if not path:
@@ -262,12 +303,44 @@ class TrainingPanel(_JobPanel):
         if hasattr(self, "versions"):
             self.show_versions()
 
+    def _sync_method(self, ws) -> None:
+        """StarDist / Cellpose for recap's own method; a module's method trains its own model."""
+        m = active_method(ws)
+        own = m is None or m.builtin
+        key = None if own else m.id
+        if key == self.for_method and self.method.count():
+            return
+        self.for_method = key
+        self.method.blockSignals(True)
+        self.method.clear()
+        if own:
+            self.method.addItems(["stardist", "cellpose"])
+        else:
+            self.method.addItem(f"{m.id}'s model" if m.can_train else f"{m.id}: cannot be trained", m.id)
+        self.method.blockSignals(False)
+        for w in (self.start, self.epochs):
+            w.setEnabled(own)
+        self.run_btn.setEnabled(own or m.can_train)
+
+    def _family(self, ws) -> tuple[str, str | None]:
+        """(model family, the module's method or None for recap's own)."""
+        if self.for_method is None:
+            return self.method.currentText(), None
+        m = active_method(ws)
+        return m.family, m.id
+
     def show_versions(self, *_) -> None:
         ws = C.STATE.workspace
         if ws is None:
             return C.fill(self.versions, [])
-        fam = self.method.currentText()
-        in_use = ws.model_in_use(fam) if ws.has_settings else None
+        self._sync_method(ws)
+        fam, method = self._family(ws)
+        if method is not None:
+            from recap.train import method_model_in_use
+
+            in_use = method_model_in_use(ws, method) if ws.has_settings else None
+        else:
+            in_use = ws.model_in_use(fam) if ws.has_settings else None
         rows, keys = [], []
         for m in ws.models(fam):
             met = m["metrics"] or {}
@@ -285,11 +358,16 @@ class TrainingPanel(_JobPanel):
         from recap.stardist_worker import worker
         from recap.train import train
 
-        fam, start = self.method.currentText(), self.start.text() or None
+        fam, method = self._family(ws)
+        start = self.start.text() or None
         epochs, note, b = self.epochs.value(), self.note.text() or None, self.bridge
         self.busy(True)
         helper = worker()
-        if helper is not None and fam == "stardist":  # TensorFlow stays out of the window's process
+        if method is not None:  # a module's method: its own training
+            from recap.train import train_method
+
+            job = lambda: train_method(ws, method, note=note, progress=b.message.emit)  # noqa: E731
+        elif helper is not None and fam == "stardist":  # TensorFlow stays out of the window's process
 
             def job():
                 return helper.call("train", progress=b.message.emit, workspace=str(ws.root), family=fam,
@@ -301,7 +379,7 @@ class TrainingPanel(_JobPanel):
     def trained(self, res) -> None:
         self.busy(False)
         self.log.append(f"Saved v{res.version}: validation F1 {res.metrics['new']['f1']} "
-                        f"(starting model {res.metrics['start']['f1']}). Select it and press "
+                        f"(before: {res.metrics['start']['f1']}). Select it and press "
                         "'Use selected version' to segment with it.")  # fmt: skip
         self.show_versions()
 
@@ -309,11 +387,14 @@ class TrainingPanel(_JobPanel):
         ws = self.workspace()
         if ws is None:
             return
-        from recap.train import compare_models
+        from recap.train import compare_method_models, compare_models
 
-        fam, b = self.method.currentText(), self.bridge
+        (fam, method), b = self._family(ws), self.bridge
         self.busy(True)
-        job = lambda: compare_models(ws, fam, progress=b.message.emit)  # noqa: E731
+        if method is not None:
+            job = lambda: compare_method_models(ws, method, progress=b.message.emit)  # noqa: E731
+        else:
+            job = lambda: compare_models(ws, fam, progress=b.message.emit)  # noqa: E731
         C.run_in_background(job, self.compared, self.failed)
 
     def compared(self, rows) -> None:
@@ -338,7 +419,13 @@ class TrainingPanel(_JobPanel):
                 != QMessageBox.StandardButton.Yes:  # fmt: skip
             return
         try:
-            value = ws.use_model(self.method.currentText(), version)
+            fam, method = self._family(ws)
+            if method is not None:
+                from recap.train import use_method_model
+
+                value = use_method_model(ws, method, version)
+            else:
+                value = ws.use_model(fam, version)
         except RecapError as e:
             return self.log.append(f"Error: {e}")
         self.log.append(f"Now using {what} ({value}). Run the out-of-date images in the recap panel.")

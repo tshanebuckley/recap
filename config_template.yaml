@@ -81,3 +81,9 @@ output:
   directory: results
   save_labels: true
   save_qc: true
+
+# Settings of counting methods from other modules (recap modules list), by module, e.g.
+#   modules:
+#     otsu-count: {min_area: 60}
+# A staining batch or an image can change them too, like the sections above.
+modules: {}

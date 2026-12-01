@@ -14,6 +14,7 @@ preview shows VRC+ nuclei in magenta and VRC− in cyan, with the counts below.
 
 | Step | Settings | What they do |
 |---|---|---|
+| 0. Channels | DAPI channel, ICP8 channel, marker channel | Which channel of the file holds each stain; changing one re-segments the preview at once. For several images or a batch, right-click > **Set channels...** shows every channel side by side (US-33). |
 | 1. Recovery | ICP8 weight, ICP8 range | How the DAPI and ICP8 channels are combined into the image the model sees. Raise the weight when infected nuclei have weak DAPI. Fix the range per staining batch. [How recovery works](../pipeline.md#1-recovery). |
 | 2. Segmentation | StarDist threshold, StarDist overlap, nucleus diameter | How sure the model must be, how much nuclei may overlap. |
 | 3. Fragments | Merge fragments | Rejoin nuclei the model split into pieces. |
@@ -22,22 +23,32 @@ preview shows VRC+ nuclei in magenta and VRC− in cyan, with the counts below.
 
 ![The Settings tab with its live preview](../images/settings_tab.png)
 
-1. **The five steps**, each setting with the tag of the level it comes from (*workspace*,
+1. **The steps** (0 to 5), each setting with the tag of the level it comes from (*workspace*,
    *batch* or *image*, US-16) and its value; an optional setting has an *on* box.
 2. **The preview's counts**: nuclei, VRC+, what the filters excluded and why. On the image, VRC+
    outlines are magenta and VRC− cyan; tick *preview excluded* in the Show bar for the excluded
    ones, or *recovered (DAPI + ICP8)* for the image the model sees.
-3. **Save to:** the workspace, the image's batch or this image (US-14, US-15); **Save**; **Undo
-   changes** (back to the saved values). The grey line under it says what the choice affects.
+3. **Unsaved changes**: here one (*Min focus*, whose name is orange and whose tag reads
+   *changed*; hover the tag for where the saved value comes from).
+4. **Save to:** the workspace, the image's batch or this image (US-14, US-15); **Save N
+   change(s)**; **Undo changes** (back to the saved values). The grey line under it says what the
+   choice affects.
+
+A setting you have changed but not saved is marked like that, and the line above **Save** lists
+the unsaved changes. Until you save, they are only in the preview: runs, counts and the images'
+states (*up to date*, *out of date*) use the saved settings alone, and the image list does not
+change. When you save, the message says how many images that made out of date.
 
 What each step does to the image, and why: [How recap counts](../pipeline.md).
 
 Hover any setting for an explanation. Filters and the infection call update in about a second;
-steps 1 and 2 rerun the model (*Segmenting...*, a few seconds). **Undo changes** returns to the
+steps 0, 1 and 2 rerun the model (*Segmenting...*, a few seconds). **Undo changes** returns to the
 saved settings.
 
-**Done when:** the preview follows your changes; leaving the Settings tab or opening another
-image with unsaved changes asks first.
+**Done when:** the preview follows your changes, the changed settings are marked, and no image
+changes state until you save. Leaving a tab, opening another image or workspace, or closing the window with unsaved settings
+asks: **Save** (then go on), **Discard** (back to what was saved: nothing of the unsaved settings is
+left behind, also when you come back) or **Cancel** (stay).
 
 **Watch out for:** a run always uses the *saved* settings. Change, look, then save (US-14, US-15).
 

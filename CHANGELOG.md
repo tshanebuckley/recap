@@ -1,5 +1,198 @@
 # Changelog
 
+## 5.6.0 — 2026-11-30
+recap becomes modular, with version-pinned modules that can be shared on GitHub or offline, and
+gets an AI assistant, offline by default, that can write new modules.
+
+- **Modules.** recap's DAPI + ICP8 counting is now the built-in module `hsv1-nuclei`, which every
+  workspace uses by default, so counts do not change. A module adds **analyses** (numbers or a
+  table from an image's results) or **counting methods** (pipelines). Built-in analyses:
+  `infection_summary`, `nucleus_sizes` (option `min_area`), `vrc_fractions`. Writing one:
+  `docs/modules.md`. Guide: US-39, US-42.
+- **Macs need macOS 13.3 or later.** pixi.toml now says so (`[system-requirements]`): current
+  conda-forge builds recap needs (via Qt and llama.cpp) require it, and without it the Mac
+  environment did not solve ("__osx >=13.3, for which no candidates were found").
+- **Module API version.** What module code may use has a version of its own (module API 1;
+  `API_VERSION` in `recap.modules.api`). A module says which it is written for (`api:` in
+  recap-module.yaml; new modules and the assistant's write it; missing means 1). recap refuses a
+  module written for a newer API (update recap) or for one it no longer runs (update the
+  module), with a plain message, instead of failing inside the module's code. `recap modules
+  list` and the Modules window show it.
+- **Several counting methods per image.** Every pipeline of every module is a method (`module`,
+  or `module:pipeline` when a module has several); each keeps its own counts, states, outlines
+  (the image's `methods/<method>/` folder; recap's own stay where they were) and run folders
+  (`method_module` in the run log; a run counts with one method). The app shows one at a time:
+  top bar > **Method** switches the Images table, states, outlines, Masks tab, Summary, Settings,
+  tuning and training, and switching back finds the earlier results. `recap run --method NAME`
+  (repeatable, or `all`), `recap status --method`, and `recap report` gives each method its own
+  column against the manual counts. Guide: US-47.
+- **Methods have settings, a preview, tuning and training.** `Module(options=...)`: settings in
+  `recap.yaml` (`modules: {module: {...}}`, for the workspace, a batch or an image; `recap
+  settings set modules.M.OPTION=V`), checked when saved, shown in the Settings tab as a form
+  with a live preview (`@MODULE.preview`); changing them makes only that module's methods out
+  of date. `Module(tuning=...)`: `recap tune --method` and Tuning in the app. `@MODULE.train`:
+  `recap train --method`, versions in `recap-data/models/module-<module>/`, `recap models
+  compare/use --method`, Training in the app.
+- **Parallel runs.** `recap run --jobs N` counts N images at once in worker processes (each with
+  its own copy of the model); outputs are written in order. If the workers stop, the remaining
+  images are counted in the main process.
+- **Corrected masks carry VRC marks.** Fix outlines > **VRC+ / VRC-**: click (VRC+), Shift+click
+  (VRC-), right-click (back to recap's call); saved with the mask (database 0005). Guide: US-48.
+- **A mask and its table always match.** Analyses, the Masks tab and training use the image's
+  corrected mask with a table measured from it (recap's measurements; `vrc_call`, `vrc_marked`,
+  `infected`), else the method's latest run, whose mask and table were written together; never
+  one from each. Analysis results are kept per source (`modules/<module>/<corrected|method>/`)
+  and record it. The Masks tab now shows a module method's own VRC call instead of recalculating
+  recap's.
+- **Number of manual counts**: a *counts* column in the Images table and `recap status`, and
+  `manual_counts` (with `counting_method`) in each run's `image_summary` and in analysis results.
+- **Dependency management**: each workspace has `recap-modules.yaml` (modules, sources, version
+  ranges, which one counts) and `recap-modules.lock` (exact version, commit and a sha256 over
+  every file), checked on every run and copied into each run folder. Sources: built in, a
+  folder, GitHub (`github:owner/repo`, versions are tags `vX.Y.Z`), any git URL, or a
+  `.recapmod` file. `recap modules add / remove / lock [--update] / sync`; downloads are cached
+  per computer by hash, so locked workspaces open offline. Guide: US-40.
+- **Version control and sharing**: each module you write is its own git repository (dulwich: no
+  git install needed). `recap modules new / test / release / history / publish /
+  github-login`; `export` / `import` for computers without internet (hash-checked). Guide: US-41,
+  US-42.
+- **The assistant** (`recap ai`, and **Assistant** in the app), built on Pydantic AI and Pydantic
+  AI Harness with skill files (recap's own and each module's). It works only through recap's
+  functions; changing settings and running images need your approval each time. AIs: Claude
+  (Anthropic API key, or through Azure/Microsoft Foundry), Microsoft 365 Copilot (work account
+  with a Copilot licence and a one-time app registration by IT; the Copilot Chat API is a
+  Microsoft preview, text only, so recap runs the functions it asks for), Azure OpenAI / Foundry
+  (Microsoft sign-in or key), OpenAI, Gemini (`recap[gemini]`), any Pydantic AI model, Ollama,
+  and the built-in model (below). Keys and sign-ins are kept in the system's password store. Guide: US-43,
+  US-44.
+- **Data policy**: asked the first time the assistant is used; the default is **numbers only**
+  (counts, settings, measurements, image names). With *previews*, each small picture is asked
+  for; *anything* sends previews without asking. `recap ai policy`.
+- **Modules written by the assistant** are drafts in `modules/drafts/` (git, with history). When
+  the assistant starts one, recap asks once: **enable it automatically when its tests pass** (no
+  code review needed) or **let me review it first** (then each test run of its code is asked for,
+  and a person enables it). The choice can be changed in Modules > Drafts or with `recap ai drafts
+  auto`. The assistant can also **change** a module it wrote (`edit_module`): the same question,
+  and the change becomes the next minor version; if its tests fail, the module stays as it was.
+  Enabled modules start at 0.1.0; `recap-data/ai/enabled.jsonl` records how each was enabled.
+  Guide: US-45.
+- **A built-in AI model, the default**: Qwen3.5-4B (Apache 2.0) runs on the computer with
+  llama.cpp's `llama-server` (conda-forge, installed with recap), started on the first message on
+  127.0.0.1 with its own key and stopped when recap closes. The assistant works without internet
+  or any account, and nothing leaves the computer. Its 3 GB file is over GitHub's 2 GiB limit per
+  release file, so each release carries it as two parts (`<file>.part1of2`, `.part2of2`; `pixi
+  run bundle ai-model`) that the installers install when they are next to the bundle. It also
+  comes with a bundle built with `--with-ai-model` (for flash drives), from a file or its first
+  part (`recap ai model install FILE`, Assistant > Set up the model...), or one download; the
+  whole file's SHA-256 is checked. `recap ai model check` (and **Check it works**) says whether
+  it works on this computer: llama-server runs, and the model starts and calls one of recap's
+  tools. The installers run it at the end, and the release workflow runs it on every system and
+  once with the real model.
+  Guide: US-46.
+- **App**: **Modules** and **Assistant** windows in the top bar (`docs/gui.md` lists their
+  commands). The *Tuning and training* tooltip now says tuning uses manual counts and training
+  corrected masks.
+- New dependencies: `llama.cpp` (CPU build, conda-forge; pip users install it themselves),
+  `pydantic-ai-slim`, `anthropic`, `openai`, `pydantic-ai-harness` (Pydantic AI's extras written
+  out as packages: conda-forge's packages have none, so pixi warned about them), `msal`,
+  `keyring`, `dulwich`, `httpx`, `packaging`. Pydantic AI's start-up banner is off and its calls
+  are traced by Logfire like the rest of recap (local unless `OTEL_EXPORTER_OTLP_ENDPOINT` is
+  set).
+- `recap uninstall --remove-settings` (and the app's checkbox) also forgets saved sign-ins (AI
+  keys, the Microsoft sign-in, the GitHub token) and removes downloaded modules.
+  `--remove-model` also removes the built-in AI model.
+- Docs: new `docs/modules.md` and guide page 9 (US-39 to US-47), US-48 on page 3; README, architecture, gui,
+  pipeline, CONTRIBUTING and the glossary updated; new screenshots of both windows.
+
+## 5.5.0 — 2026-11-30
+For the development workflow: uninstalling, logging, unsaved work that really goes when you
+discard it, clearer settings, a publisher name on Windows, and tuning against manual counts.
+
+- **Tuning is scored against the manual counts**, not the corrected masks. It adjusts the
+  settings of the unsupervised steps that make recap's first masks (ICP8 weight; StarDist's
+  thresholds or the classical method's smoothing, threshold and watershed; fragment merging; the
+  focus, roundness and border filters; and, when the counts recorded VRC+, the infection call)
+  and keeps those whose counts come closest: nuclei as a % of the manual count plus % VRC+ in
+  percentage points (an image counted by several people: their average). Corrected masks are now
+  only for training and comparing model versions. `recap tune` and the Tuning tab report "nuclei
+  off by", whether recap counts more or fewer, and "% VRC+ off by". Tuning trials from before
+  5.5 (F1) are listed after the new ones. Guide: US-17.
+- **Uninstall** from the app (Images > More > Uninstall recap...), from Windows' Settings > Apps,
+  or with `recap uninstall` (`--all-versions`, `--remove-settings`, `--remove-model`): the
+  installed program (deleted a moment after recap closes), its desktop and Start-menu icons and
+  its Apps entry. Workspaces are never touched; from a source checkout only the icons go.
+  Guide: US-37.
+- **Logging with structlog and Pydantic Logfire.** Every command and the app print their
+  start-up details in the terminal (version, where recap is installed, Python, system, log file,
+  where telemetry goes); `gui`, `run`, `tune` and `train` also what they do. New `--log-level`
+  (and `RECAP_LOG_LEVEL`). Everything is kept in `logs/recap.log` in the user settings folder.
+  Nothing leaves the computer unless `OTEL_EXPORTER_OTLP_ENDPOINT` names an OpenTelemetry server:
+  then messages and the timing of runs, images and tuning trials go there (Logfire's SDK, with
+  Logfire's own service off). New dependencies: `structlog`, `logfire`. Guide: US-38.
+- **Unsaved work**: leaving the Count, Fix outlines or Settings tab, another image or workspace,
+  reloading the same image (after its channels change) or closing the window asks **Save /
+  Discard / Cancel**. Discard now really goes back to what was saved: discarded settings no
+  longer reappear when you return to the Settings tab, discarded points and outline edits are
+  removed. Before, Discard only let you leave, and reloading an image could drop unsaved points
+  without asking.
+- **Settings tab**: changed but unsaved settings are marked (orange name, tag *changed*), a line
+  lists them and says that runs, counts and image states use only saved settings; **Save N
+  change(s)** and **Undo changes** are enabled only when there is something to save or undo.
+  Saving says how many images it made out of date; nothing changes state before that.
+- **Windows installer**: `Install recap.exe` (built from `packaging/installer.cs`) replaces
+  `Install recap.bat`. It carries the publisher, Shane Buckley, and recap's icon; recap is listed
+  in Settings > Apps with that publisher. It is not code-signed yet, so Windows still reports an
+  unverified publisher (CONTRIBUTING: how to sign it later). CI checks the publisher and that
+  uninstalling removes the installed folder on all three systems.
+- Fixes: the Tuning tab's *Use the best settings for* list was empty until a workspace was opened
+  again; the outline-width box could be cut off in a crowded Show bar; the screenshot script runs
+  StarDist in its helper process, as the app does (it crashed in OpenGL otherwise).
+
+## 5.4.0 — 2026-11-30
+Usability: channels per image, two new tabs for looking at an image, a right-click menu with
+Delete, a lock for the view, and outlines you can size and read.
+
+- **Channels per image or batch.** Which channel holds DAPI, ICP8 and the marker is now a setting
+  a batch or a single image can change, like any other (`input.dapi_channel`, `vrc_channel`,
+  `neuron_channel` under `batches:` / `images:` in recap.yaml). In the app: right-click >
+  **Set channels...** shows every channel of the image side by side and saves for these images,
+  their batch(es) or every image, naming any image that still uses other channels; or the
+  Settings tab's new step *0. Channels*, with the live preview. Terminal: `recap settings set
+  input.dapi_channel=N --image IMG --reason ...`. Changing channels makes the images out of date.
+  Two stains on one channel are refused, and an image with fewer channels than the settings name
+  stops with a message naming the fix. Guide: US-33.
+- **Raw image tab.** Every channel of the file, each with its own colour, on/off and brightness
+  range. Find objects in a channel, or in a merge of chosen channels with one of them weighted
+  (it starts as the recovery step), by Otsu's method (or Li, triangle) and watershed, with the
+  object count. Nothing is saved. Terminal: the new `recap threshold IMG -c N [-c M
+  --weight-channel M --weight W] [-o FILE]`. Guide: US-35.
+- **Masks tab.** The saved mask (corrected if any) over the channels, VRC+ (magenta) and VRC−
+  (cyan) on or off separately, as outlines over the whole image or with only the nuclei visible.
+  Guide: US-36. Both new tabs load the image when first shown, and **Open in new window** gives
+  either one a window of its own that follows the open image.
+- **Right-click menu on the images table**: open, run, set batch, set channels, ignore / stop
+  ignoring, summary, count in Fiji, show the image file or the output folder, copy paths, and
+  **Delete...**. Deleting moves the images' raw files and output folders to
+  `recap-data/deleted/<date_time>/` with `deleted.json` (batch, own settings, manual counts with
+  their points, masks, results), then removes them from the database and recap.yaml: recoverable
+  by hand. Terminal: the new `recap delete IMG... [--yes]`. Guide: US-34.
+- **Lock** (padlock at the left of the Show bar): no panning or zooming in any tab, for example
+  while drawing outlines; clicks still count and draw.
+- **Outline width** (1 to 8 px) for every outline in the window, and a **legend** under the Show
+  bar saying what each colour means in the current tab. recap's outlines in the Images and Fix
+  outlines tabs are now coloured by its call, VRC+ magenta and VRC− cyan (corrected masks too),
+  with nuclei drawn or split since in yellow; excluded nuclei are grey.
+- The window has six tabs (Images, Raw image, Masks, Count, Fix outlines, Settings); Ctrl+1 to
+  Ctrl+6 switch between them.
+- Library: `explore` (merge, threshold, classify), `Workspace.set_channels`,
+  `Workspace.delete_images`, `pipeline.check_channels`.
+- Docs: guide stories US-33 to US-36, US-08 and US-11 updated, new pictures (the table's menu,
+  Set channels, the Raw image and Masks tabs) and the window picture with the lock, outline width
+  and legend; `docs/gui.md`, the pipeline page, the glossary, the architecture page and the README.
+- Tests: channels per image and batch, refused channel settings, deleting (files, records,
+  rescans) from the library, the terminal and the app, the right-click menu, the new tabs, the
+  separate window, the lock and the outline width.
+
 ## 5.3.5 — 2026-11-27
 Fix: the window was still too wide for small laptop screens on Windows (the CI test
 `test_window_stays_on_the_screen` failed there: 1020 px minimum, against 863 on Linux).

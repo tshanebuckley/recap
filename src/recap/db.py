@@ -72,6 +72,7 @@ class RunRow(SQLModel, table=True):
     model: str | None = None
     recap_version: str | None = None
     log_path: str | None = None
+    module: str | None = None  # the module that counted (None: before 5.6, recap's own = hsv1-nuclei)
 
 
 class ResultRow(SQLModel, table=True):
@@ -119,6 +120,9 @@ class MaskRow(SQLModel, table=True):
     edited_at: str | None = None
     n_nuclei: int | None = None
     note: str | None = None
+    vrc: dict | None = Field(
+        default=None, sa_column=Column(JSON)
+    )  # a person's marks {label: VRC+?}; others: recap's call
 
 
 class ModelRow(SQLModel, table=True):
